@@ -1,13 +1,17 @@
-import { Get, Param, Controller, ParseIntPipe, Query } from '@nestjs/common';
+// Nest framework
+import { Get, Param, Query, Controller, ParseIntPipe } from '@nestjs/common';
 import { ApiBearerAuth, ApiQuery, ApiTags } from '@nestjs/swagger';
 
-import { Auth, GetCompany, Resource } from '../../auth/decorators';
-
+// Tipos (interfaces + enums)
 import { TicketStatus } from './enums';
 import { ValidPermissions, ValidResourses } from 'src/common/enums';
 
-import { TicketsService } from './tickets.service';
+// DTOs
 import { TicketForCashierFilterDto } from './pagination/ticket-for-cashier-pagination.dto';
+
+// Servicios / helpers
+import { Auth, GetCompany, Resource } from '../../auth/decorators';
+import { TicketsService } from './tickets.service';
 
 //!
 @Resource(ValidResourses.TICKET)

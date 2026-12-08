@@ -6,13 +6,13 @@ import {
 
 import { LoginType } from 'src/common/enums';
 
-import { User } from 'src/modules/users/entities/user.entity';
+import { AuthRequest } from '../interfaces';
 
 export const GetUser = createParamDecorator(
   (data: string, cxt: ExecutionContext) => {
-    const req = cxt.switchToHttp().getRequest();
+    const req = cxt.switchToHttp().getRequest<AuthRequest>();
 
-    const user: User = req.user;
+    const user = req.user;
     const userType = req.userType;
 
     if (!user)

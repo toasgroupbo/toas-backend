@@ -19,6 +19,7 @@ import { Travel } from './entities/travel.entity';
 import { TravelSeat } from './entities/travel-seat.entity';
 import { UsersModule } from '../users/users.module';
 import { WalletModule } from '../wallet/wallet.module';
+import { CommissionsModule } from '../commissions/commissions.module';
 
 @Module({
   imports: [
@@ -28,6 +29,8 @@ import { WalletModule } from '../wallet/wallet.module';
     OwnersModule,
 
     WalletModule,
+
+    CommissionsModule,
 
     forwardRef(() => UsersModule),
 

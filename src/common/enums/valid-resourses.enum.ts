@@ -7,7 +7,9 @@ export enum ValidResoursesForAdmins {
   CASHIER = 'CASHIER',
   OWNER = 'OWNER',
   BUS = 'BUS',
-  PLACES = 'PLACES',
+  //! antes 'PLACES': no coincidía con ValidResourses.PLACE y el permiso no servía (403).
+  //! CreateRolePermissionDto sigue aceptando 'PLACES' y lo convierte
+  PLACE = 'PLACE',
   OFFICE = 'OFFICE',
   ROUTE = 'ROUTE',
   TRAVEL = 'TRAVEL',
@@ -22,6 +24,8 @@ export enum ValidResoursesForAdmins {
 export enum ValidResourses {
   //! solo el superadmin
   ROL = 'ROL',
+  SETTING = 'SETTING', //! términos y políticas (GET /settings es público)
+  CERTIFICATE = 'CERTIFICATE', //! certificados del BCP (/multimedia/certificates)
 
   USER = 'USER',
   COMPANY = 'COMPANY',
@@ -43,6 +47,7 @@ export enum ValidResourses {
   DASHBOARD = 'DASHBOARD',
   COMMISSION = 'COMMISSION',
   TRANSACTION = 'TRANSACTION',
+  REPORT = 'REPORT', //! reportes (/reports): Finanzas (super admin) y Ventas por cajero (empresa)
 
   //! solo el cashier
 

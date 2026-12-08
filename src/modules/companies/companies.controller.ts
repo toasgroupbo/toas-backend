@@ -1,3 +1,4 @@
+// Nest framework
 import {
   Get,
   Post,
@@ -13,12 +14,15 @@ import {
 } from '@nestjs/common';
 import { ApiBearerAuth, ApiQuery, ApiTags } from '@nestjs/swagger';
 
-import { Auth, Resource } from 'src/auth/decorators';
+// Tipos (interfaces + enums)
 import { ValidPermissions, ValidResourses } from 'src/common/enums';
 
+// DTOs
 import { CreateCompanyDto, UpdateCompanyDto } from './dto';
 import { ReportPaginationDto } from './pagination/report-pagination.dto';
 
+// Servicios / helpers
+import { Auth, Resource } from 'src/auth/decorators';
 import { CompanyService } from './companies.service';
 
 //!
@@ -53,7 +57,8 @@ export class CompanyController {
   @ApiQuery({ name: 'enabled', required: false, type: Boolean })
   @Get()
   findAll(
-    @Query('enabled', new DefaultValuePipe(true), ParseBoolPipe) enabled: boolean,
+    @Query('enabled', new DefaultValuePipe(true), ParseBoolPipe)
+    enabled: boolean,
   ) {
     return this.companyService.findAll(enabled);
   }
@@ -79,7 +84,6 @@ export class CompanyController {
   salesReport(@Query() pagination: ReportPaginationDto) {
     return this.companyService.salesReport(pagination);
   }
-
   //? ============================================================================================== */
   //?                                        FindOne                                                 */
   //? ============================================================================================== */

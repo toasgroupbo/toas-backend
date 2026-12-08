@@ -1,13 +1,19 @@
+// Nest framework
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
-import { IsEnum, IsOptional, IsString } from 'class-validator';
 
+// Librerías externas
+import { IsEnum, IsString, IsOptional, IsNotEmpty } from 'class-validator';
+
+// Tipos (interfaces + enums)
 import { BankCode } from '../enums/bank-code.enum';
-
 import {
   DocumentType,
   BranchOfficeId,
   DocumentExtension,
 } from '../entities/bank-account.entity';
+
+//! account, titularName y documentNumber no pueden ser "": antes se guardaban vacíos y el pago al
+//! dueño fallaba recién al procesarse. Lo usan también companies y owners (create y update)
 
 export class CreateBankAccountDto {
   @ApiProperty({
@@ -19,12 +25,14 @@ export class CreateBankAccountDto {
 
   @ApiProperty({ example: '1234567890' })
   @IsString()
+  @IsNotEmpty()
   account: string;
 
   @ApiProperty({
     example: 'Nombre del titular',
   })
   @IsString()
+  @IsNotEmpty()
   titularName: string;
 
   @ApiProperty({
@@ -36,6 +44,7 @@ export class CreateBankAccountDto {
 
   @ApiProperty({ example: '1234567890' })
   @IsString()
+  @IsNotEmpty()
   documentNumber: string;
 
   @ApiProperty({

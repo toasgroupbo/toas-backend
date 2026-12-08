@@ -1,39 +1,61 @@
+// Nest framework
 import {
+  Logger,
   Injectable,
   NotFoundException,
   BadRequestException,
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { DataSource, IsNull, Repository } from 'typeorm';
+
+// Librerías externas
+import {
+  In,
+  Not,
+  IsNull,
+  DataSource,
+  Repository,
+  EntityManager,
+} from 'typeorm';
 import { randomUUID } from 'crypto';
 
-import { envs } from 'src/config/environments/environments';
-
-import { SeatStatus } from 'src/common/enums';
+// Tipos (interfaces + enums)
+import { LoginType, SeatStatus } from 'src/common/enums';
 import { TicketType } from '../tickets/enums';
 import { PaymentType } from '../tickets/enums/payment-type.enum';
 import { TicketStatus } from '../tickets/enums/ticket-status.enum';
+import type { Principal } from 'src/auth/decorators';
+import {
+  Collector,
+  QrCallbackResponse,
+} from './interfaces/qr-callback-response.interface';
+import { QrGenerateResponse } from './interfaces/qr-generate-response.interface';
 
+// Constantes
+import { envs } from 'src/config/environments/environments';
+
+// DTOs
 import { GenerateQrDto } from './dto/generate-qr.dto';
 import { GenerateWalletForRechargeDto } from './dto/recharge-qr.dto';
 
-import { QrCallbackResponse } from './interfaces/qr-callback-response.interface';
-import { QrGenerateResponse } from './interfaces/qr-generate-response.interface';
-
-import { HttpService } from './http/http.service';
-import { WalletService } from '../wallet/wallet.service';
-import { TicketsService } from '../tickets/tickets.service';
-
+// Entidades
 import {
   PaymentQR,
   PaymentStatusEnum,
   QrPaymentTypeEnum,
+  CUSTOMER_RECHARGE_COLLECTOR,
 } from './entities/payment-qr.entity';
 import { Ticket } from '../tickets/entities/ticket.entity';
 import { Customer } from '../customers/entities/customer.entity';
 
+// Servicios / helpers
+import { BcpQrError, HttpService } from './http/http.service';
+import { WalletService } from '../wallet/wallet.service';
+import { TicketsService } from '../tickets/tickets.service';
+
 @Injectable()
 export class PaymentsService {
+  private readonly logger = new Logger(PaymentsService.name);
+
   constructor(
     @InjectRepository(PaymentQR)
     private readonly paymentQrRepository: Repository<PaymentQR>,
@@ -49,94 +71,21 @@ export class PaymentsService {
   //?                                   Generate_QR                                                  */
   //? ============================================================================================== */
 
-  async generateQr(dto: GenerateQrDto) {
-    const queryRunner = this.dataSource.createQueryRunner();
-    await queryRunner.connect();
-    await queryRunner.startTransaction();
+  //! 3 pasos: (1) transacción que debita la wallet y marca el ticket PENDING_PAYMENT,
+  //! (2) llamada al BCP fuera de transacción (hasta 45 s), (3) transacción que guarda el PaymentQR
+  async generateQr(dto: GenerateQrDto, principal: Principal) {
+    const reserved = await this.reserveTicketForQr(dto.ticketId, principal);
 
-    let ticket: Ticket | null;
-    let IdCorrelation: string;
+    if ('paidWithWallet' in reserved) return reserved.paidWithWallet;
 
-    try {
-      // 1. Validar y bloquear ticket
-
-      const ticketWithoutRelations = await queryRunner.manager
-        .createQueryBuilder(Ticket, 'ticket')
-        .setLock('pessimistic_write')
-        .where('ticket.id = :ticketId', { ticketId: Number(dto.ticketId) })
-        .andWhere('ticket.status = :status', {
-          status: TicketStatus.RESERVED,
-        })
-        .andWhere('ticket.payment_type = :paymentType', {
-          paymentType: PaymentType.QR,
-        })
-        .andWhere(
-          '(ticket.reserve_expiresAt IS NULL OR ticket.reserve_expiresAt > NOW())',
-        )
-        .getOne();
-
-      if (!ticketWithoutRelations) {
-        throw new BadRequestException('Ticket not available for QR generation');
-      }
-
-      ticket = await queryRunner.manager.findOne(Ticket, {
-        where: { id: ticketWithoutRelations.id },
-        relations: { travelSeats: true, buyer: true },
-      });
-
-      if (!ticket) {
-        throw new BadRequestException('Ticket not available for QR generation');
-      }
-
-      IdCorrelation = `TICKET-${ticket.id}-${randomUUID().slice(0, 8)}`;
-
-      //! wallet
-
-      if (
-        Number(ticket.wallet_amount) > 0 &&
-        ticket.type == TicketType.IN_APP &&
-        ticket.buyer
-      ) {
-        await this.walletService.consumeForTicket({
-          customer: ticket.buyer,
-          ticket,
-          amount: Number(ticket.wallet_amount),
-          manager: queryRunner.manager,
-        });
-      }
-
-      if (Number(ticket.qr_amount) === 0) {
-        await this.ticketsService.confirmWithManager(
-          ticket,
-          queryRunner.manager,
-        );
-
-        await queryRunner.commitTransaction();
-
-        return {
-          message: 'Ticket paid fully with wallet',
-          status: TicketStatus.SOLD,
-          ticketId: ticket,
-        };
-      }
-
-      //! wallet
-
-      // 2. NO hacer commit todavía, esperamos al QR
-      await queryRunner.commitTransaction();
-    } catch (error) {
-      await queryRunner.rollbackTransaction();
-      throw error;
-    } finally {
-      await queryRunner.release();
-    }
+    const { ticket, IdCorrelation } = reserved;
+    const amount = Number(ticket.qr_amount);
 
     // ============================================================
-    // 3. LLAMAR AL BANCO (FUERA DE TRANSACCIÓN)
+    // 2. LLAMAR AL BANCO (FUERA DE TRANSACCIÓN)
     // ============================================================
 
     let result: QrGenerateResponse;
-    const amount = Number(ticket.qr_amount);
 
     try {
       result = await this.httpService.generateQr({
@@ -153,60 +102,228 @@ export class PaymentsService {
         ],
       });
     } catch (error) {
-      if (ticket.buyer) {
-        await this.dataSource.transaction(async (manager) => {
-          await this.walletService.restoreCreditsFromExpiredTicket(
-            ticket,
-            ticket.buyer!,
-            manager,
-          );
-        });
-      }
+      this.logger.error(
+        `BCP QR generation failed for ticket ${ticket.id} (${IdCorrelation}): ${this.describeError(error)}`,
+      );
 
+      await this.releaseTicketAfterQrFailure(ticket);
       throw new BadRequestException('QR generation failed. Please try again.');
     }
 
     // ============================================================
-    // 4. GUARDAR PAYMENTQR Y ACTUALIZAR TICKET (NUEVA TRANSACCIÓN)
+    // 3. GUARDAR PAYMENTQR Y ACTUALIZAR TICKET (NUEVA TRANSACCIÓN)
     // ============================================================
 
-    await this.dataSource.transaction(async (manager) => {
-      // 4.1 Actualizar ticket
-      await manager.update(Ticket, ticket.id, {
-        status: TicketStatus.PENDING_PAYMENT,
-        reserve_expiresAt: this.getReservationExpiryQr(),
-      });
+    const reserveExpiresAt = this.getReservationExpiryQr();
 
-      // 4.2 Actualizar asientos
-      for (const seat of ticket.travelSeats) {
-        seat.status = SeatStatus.PENDING_PAYMENT;
-        await manager.save(seat);
-      }
+    let stillPending: boolean;
 
-      // 4.3 Crear PaymentQR
-      const paymentQr = manager.create(PaymentQR, {
+    try {
+      stillPending = await this.saveGeneratedQr(
+        ticket,
         IdCorrelation,
-        ticket: ticket,
-        qrImage: result.data.qrImage,
-        amount: amount.toString(),
-        qrId: result.data.id,
-        expirationDate: result.data.expirationDate,
-        state: result.state,
-        message: result.message,
+        amount,
+        result,
+        reserveExpiresAt,
+      );
+    } catch (error) {
+      //! el QR existe en el banco pero no se guardó: el cliente nunca lo recibe, así que no lo
+      //! puede pagar. Se deshace igual que una falla del banco (si igual llegara un pago, el
+      //! callback lo registra como CorrelationId desconocido)
+      this.logger.error(
+        `QR ${IdCorrelation} was generated by the BCP but could not be saved for ticket ${ticket.id}: ${this.describeError(error)}`,
+      );
 
-        status: PaymentStatusEnum.PENDING,
-        payment_type: QrPaymentTypeEnum.TICKET,
-      });
+      await this.releaseTicketAfterQrFailure(ticket);
+      throw new BadRequestException('QR generation failed. Please try again.');
+    }
 
-      await manager.save(paymentQr);
-    });
+    if (!stillPending) {
+      throw new BadRequestException(
+        'The ticket expired or was cancelled while generating the QR',
+      );
+    }
 
     return {
       ...result,
       ticketId: ticket.id,
       status: TicketStatus.PENDING_PAYMENT,
-      reserve_expiresAt: this.getReservationExpiryQr(),
+      reserve_expiresAt: reserveExpiresAt,
     };
+  }
+
+  //? ============================================================================================== */
+
+  //! paso 3 de generateQr. Devuelve false si el ticket dejó de estar PENDING_PAYMENT mientras se
+  //! esperaba al banco (el PaymentQR se guarda igual, CANCELLED)
+  private async saveGeneratedQr(
+    ticket: Ticket,
+    IdCorrelation: string,
+    amount: number,
+    result: QrGenerateResponse,
+    reserveExpiresAt: Date,
+  ): Promise<boolean> {
+    return this.dataSource.transaction(async (manager) => {
+      //! mientras se esperaba al banco el ticket pudo vencer o cancelarse
+      const current = await manager
+        .createQueryBuilder(Ticket, 'ticket')
+        .setLock('pessimistic_write')
+        .where('ticket.id = :id', { id: ticket.id })
+        .andWhere('ticket.status = :status', {
+          status: TicketStatus.PENDING_PAYMENT,
+        })
+        .getOne();
+
+      if (current) {
+        await manager.update(Ticket, ticket.id, {
+          reserve_expiresAt: reserveExpiresAt,
+        });
+
+        for (const seat of ticket.travelSeats) {
+          seat.status = SeatStatus.PENDING_PAYMENT;
+        }
+        await manager.save(ticket.travelSeats);
+      }
+
+      //! el QR ya existe en el banco: se guarda igual. Si el ticket ya no estaba pendiente queda
+      //! CANCELLED y, si alguien lo paga, el callback lo trata como pago tardío (devolución a la wallet)
+      const paymentQr = manager.create(PaymentQR, {
+        IdCorrelation,
+        ticket: ticket,
+        qrImage: result.data.qrImage,
+        amount: amount.toString(),
+        qrId: String(result.data.id),
+        expirationDate: result.data.expirationDate,
+        state: result.state,
+        message: result.message,
+
+        status: current
+          ? PaymentStatusEnum.PENDING
+          : PaymentStatusEnum.CANCELLED,
+        payment_type: QrPaymentTypeEnum.TICKET,
+      });
+
+      await manager.save(paymentQr);
+
+      return !!current;
+    });
+  }
+
+  //? ============================================================================================== */
+
+  //! deshace el paso 1 cuando el QR no llega al cliente: devuelve la wallet y el ticket vuelve a
+  //! RESERVED para que se pueda reintentar (si nadie lo canceló o venció mientras tanto).
+  //! La devolución solo revierte débitos activos: si el ticket ya se canceló, no devuelve dos veces
+  private async releaseTicketAfterQrFailure(ticket: Ticket) {
+    await this.dataSource.transaction(async (manager) => {
+      if (ticket.buyer) {
+        await this.walletService.restoreCreditsFromExpiredTicket(
+          ticket,
+          ticket.buyer,
+          manager,
+          'qr_generation_failed',
+        );
+      }
+
+      await manager.update(
+        Ticket,
+        { id: ticket.id, status: TicketStatus.PENDING_PAYMENT },
+        { status: TicketStatus.RESERVED },
+      );
+    });
+  }
+
+  //? ============================================================================================== */
+
+  //! paso 1 de generateQr. Deja el ticket en PENDING_PAYMENT antes de soltar el lock: así un
+  //! segundo pedido (doble toque) no vuelve a debitar la wallet ni genera otro QR mientras
+  //! se espera al banco
+  private async reserveTicketForQr(
+    ticketId: number,
+    principal: Principal,
+  ): Promise<
+    | { ticket: Ticket; IdCorrelation: string }
+    | { paidWithWallet: Record<string, unknown> }
+  > {
+    const queryRunner = this.dataSource.createQueryRunner();
+    await queryRunner.connect();
+    await queryRunner.startTransaction();
+
+    try {
+      const manager = queryRunner.manager;
+
+      const locked = await manager
+        .createQueryBuilder(Ticket, 'ticket')
+        .setLock('pessimistic_write')
+        .where('ticket.id = :ticketId', { ticketId: Number(ticketId) })
+        .andWhere('ticket.status = :status', {
+          status: TicketStatus.RESERVED,
+        })
+        .andWhere('ticket.payment_type = :paymentType', {
+          paymentType: PaymentType.QR,
+        })
+        .andWhere(
+          '(ticket.reserve_expiresAt IS NULL OR ticket.reserve_expiresAt > NOW())',
+        )
+        .getOne();
+
+      const ticket = locked
+        ? await manager.findOne(Ticket, {
+            where: { id: locked.id },
+            relations: {
+              travelSeats: true,
+              buyer: true,
+              travel: { company: true },
+            },
+          })
+        : null;
+
+      if (!ticket || !this.canAccessTicket(ticket, principal)) {
+        throw new BadRequestException('Ticket not available for QR generation');
+      }
+
+      const IdCorrelation = `TICKET-${ticket.id}-${randomUUID().slice(0, 8)}`;
+
+      if (
+        Number(ticket.wallet_amount) > 0 &&
+        ticket.type === TicketType.IN_APP &&
+        ticket.buyer
+      ) {
+        await this.walletService.consumeForTicket({
+          customer: ticket.buyer,
+          ticket,
+          amount: Number(ticket.wallet_amount),
+          manager,
+        });
+      }
+
+      if (Number(ticket.qr_amount) === 0) {
+        await this.ticketsService.confirmWithManager(ticket, manager);
+        await queryRunner.commitTransaction();
+        this.ticketsService.notifyTicketSold(ticket);
+
+        //! la clave se llama ticketId pero trae el ticket entero: el front ya la consume así
+        return {
+          paidWithWallet: {
+            message: 'Ticket paid fully with wallet',
+            status: TicketStatus.SOLD,
+            ticketId: ticket,
+          },
+        };
+      }
+
+      await manager.update(Ticket, ticket.id, {
+        status: TicketStatus.PENDING_PAYMENT,
+      });
+
+      await queryRunner.commitTransaction();
+      return { ticket, IdCorrelation };
+    } catch (error) {
+      await queryRunner.rollbackTransaction();
+      throw error;
+    } finally {
+      await queryRunner.release();
+    }
   }
 
   //? ============================================================================================== */
@@ -214,34 +331,33 @@ export class PaymentsService {
   //? ============================================================================================== */
 
   async generateQrForRecharge(dto: GenerateWalletForRechargeDto) {
-    const customers: Customer[] = [];
+    const found = await this.dataSource.manager.find(Customer, {
+      where: { id: In(dto.customerIds), accountDeletedAt: IsNull() },
+    });
 
-    for (const customerId of dto.customerIds) {
-      const customer = await this.dataSource.manager.findOne(Customer, {
-        where: { id: customerId, accountDeletedAt: IsNull() },
-      });
-
+    const customers = dto.customerIds.map((customerId) => {
+      const customer = found.find((c) => c.id === customerId);
       if (!customer) {
         throw new BadRequestException(
           `Customer with ID ${customerId} not found`,
         );
       }
-      customers.push(customer);
-    }
+      return customer;
+    });
 
     const totalAmount = dto.amountPerCustomer * dto.customerIds.length;
     const IdCorrelation = `RECHARGE-${randomUUID().slice(0, 8)}`;
 
-    // Construir collectors: uno por cada cliente
+    //! el primer collector marca el tipo; después uno por cliente con su monto.
+    //! el banco los devuelve tal cual en el callback y de ahí se sabe a quién acreditar
     const collectors = [
       {
         name: QrPaymentTypeEnum.WALLET_RECHARGE,
         parameter: 'RechargeType',
         value: 'MULTIPLE',
       },
-      // Un collector por cada cliente
       ...customers.map((customer, index) => ({
-        name: 'CUSTOMER_RECHARGE',
+        name: CUSTOMER_RECHARGE_COLLECTOR,
         parameter: `customer_${customer.id}`,
         value: JSON.stringify({
           customerId: customer.id,
@@ -262,27 +378,26 @@ export class PaymentsService {
         collectors: collectors,
       });
     } catch (error) {
+      this.logger.error(
+        `BCP QR generation failed for recharge ${IdCorrelation}: ${this.describeError(error)}`,
+      );
       throw new BadRequestException('QR generation failed. Please try again.');
     }
 
-    // Guardar PaymentQR con metadata de customers
-    await this.dataSource.transaction(async (manager) => {
-      const paymentQrRepo = manager.getRepository(PaymentQR);
-
-      const paymentQr = paymentQrRepo.create({
+    await this.paymentQrRepository.save(
+      this.paymentQrRepository.create({
         IdCorrelation,
         qrImage: result.data.qrImage,
         amount: totalAmount.toString(),
-        qrId: result.data.id,
+        qrId: String(result.data.id),
         expirationDate: result.data.expirationDate,
         state: result.state,
         message: result.message,
 
         status: PaymentStatusEnum.PENDING,
         payment_type: QrPaymentTypeEnum.WALLET_RECHARGE,
-      });
-      await paymentQrRepo.save(paymentQr);
-    });
+      }),
+    );
 
     return {
       message: `QR generado para recarga de ${dto.customerIds.length} cliente(s)`,
@@ -299,8 +414,21 @@ export class PaymentsService {
   //?                                    Verify_QR                                                   */
   //? ============================================================================================== */
 
-  async verifyQr(ticketId: number) {
-    return await this.ticketsService.verifyQr(ticketId);
+  async verifyQr(ticketId: number, principal: Principal) {
+    const ticket = await this.dataSource.manager.findOne(Ticket, {
+      where: { id: ticketId, status: Not(TicketStatus.CANCELLED) },
+      relations: { paymentQr: true, buyer: true, travel: { company: true } },
+    });
+
+    if (!ticket || !this.canAccessTicket(ticket, principal)) {
+      throw new NotFoundException(`Ticket with ID ${ticketId} not found`);
+    }
+
+    if (!ticket.paymentQr) {
+      throw new NotFoundException('QR code not found for this ticket');
+    }
+
+    return { status: ticket.paymentQr.status };
   }
 
   async verifyRechargeQr(IdCorrelation: string) {
@@ -322,145 +450,276 @@ export class PaymentsService {
   //? ============================================================================================== */
 
   async callback(dto: QrCallbackResponse) {
-    const { CorrelationId, Collectors } = dto;
+    const { CorrelationId } = dto;
 
     const queryRunner = this.dataSource.createQueryRunner();
     await queryRunner.connect();
     await queryRunner.startTransaction();
 
     try {
-      const paymentQr = await queryRunner.manager.findOne(PaymentQR, {
-        where: { IdCorrelation: CorrelationId },
-        relations: {
-          ticket: { buyer: true, travelSeats: true },
-        },
-      });
+      const manager = queryRunner.manager;
+
+      //! lock: si el banco manda dos avisos a la vez, el segundo espera y ve PAID
+      //! (sin lock los dos veían PENDING y una recarga se podía acreditar dos veces)
+      const paymentQr = await manager
+        .createQueryBuilder(PaymentQR, 'paymentQr')
+        .setLock('pessimistic_write')
+        .where('paymentQr.IdCorrelation = :id', { id: CorrelationId })
+        .getOne();
 
       if (!paymentQr) {
+        this.logger.warn(
+          `QR callback for unknown CorrelationId ${CorrelationId}`,
+        );
         await queryRunner.rollbackTransaction();
         return;
       }
 
+      //! reintento del banco de un pago ya procesado
       if (paymentQr.status === PaymentStatusEnum.PAID) {
         await queryRunner.commitTransaction();
         return;
       }
 
-      // El ticket fue cancelado por el cliente antes de que el banco confirmara
-      // el pago: se ignora la confirmación para no revivir un ticket cancelado.
-      if (paymentQr.status === PaymentStatusEnum.CANCELLED) {
-        await queryRunner.commitTransaction();
-        return;
-      }
+      this.logAmountMismatch(paymentQr, dto);
 
-      // ============================================================
-      // IDENTIFICAR EL TIPO POR EL COLLECTOR
-      // ============================================================
+      let soldTicket: Ticket | null = null;
 
-      const ticketCollector = Collectors?.find(
-        (c) => c.Name === QrPaymentTypeEnum.TICKET,
-      );
-      const rechargeCollector = Collectors?.find(
-        (c) => c.Name === QrPaymentTypeEnum.WALLET_RECHARGE,
-      );
-
-      if (ticketCollector) {
-        if (paymentQr.ticket) {
-          await this.ticketsService.confirmWithManager(
-            paymentQr.ticket,
-            queryRunner.manager,
-          );
-        }
-      } else if (rechargeCollector) {
-        // Buscar TODOS los collectors de tipo CUSTOMER_RECHARGE
-        const customerRechargeCollectors = Collectors?.filter(
-          (c) => c.Name === 'CUSTOMER_RECHARGE',
-        );
-
-        if (
-          !customerRechargeCollectors ||
-          customerRechargeCollectors.length === 0
-        ) {
+      if (paymentQr.payment_type === QrPaymentTypeEnum.WALLET_RECHARGE) {
+        const processed = await this.processRecharge(paymentQr, dto, manager);
+        if (!processed) {
           await queryRunner.rollbackTransaction();
           return;
         }
-
-        const results: any[] = [];
-
-        // Procesar cada collector (cada cliente)
-        for (const collector of customerRechargeCollectors) {
-          let customerData;
-          try {
-            customerData = JSON.parse(collector.Value);
-          } catch (error) {
-            results.push({
-              collector: collector.Parameter,
-              success: false,
-              error: 'Invalid collector data format',
-            });
-            continue;
-          }
-
-          const { customerId, amount } = customerData;
-
-          // Buscar el cliente
-          //! si eliminó su cuenta después de generar el QR, no se le acredita (igual que antes con el soft delete)
-          const customer = await queryRunner.manager.findOne(Customer, {
-            where: { id: customerId, accountDeletedAt: IsNull() },
-          });
-
-          if (!customer) {
-            results.push({
-              customerId,
-              success: false,
-              error: 'Customer not found',
-            });
-            continue;
-          }
-
-          try {
-            // Crear la transacción de crédito para este cliente
-            const transaction = await this.walletService.creditFromRecharge({
-              customer,
-              amount: amount,
-              correlationId: paymentQr.IdCorrelation,
-              paymentData: dto,
-              manager: queryRunner.manager,
-              paymentQr: paymentQr,
-            });
-
-            results.push({
-              customerId,
-              success: true,
-              transactionId: transaction.id,
-              amount: amount,
-            });
-          } catch (error) {
-            results.push({
-              customerId,
-              success: false,
-              error: error.message,
-            });
-          }
-        }
-
-        // Opcional: Si algún cliente falló, loguear pero no hacer rollback
-        /* const failedResults = results.filter((r) => !r.success);
-        if (failedResults.length > 0) {
-          console.error('Failed recharges:', failedResults);
-        } */
+      } else {
+        soldTicket = await this.processTicketPayment(paymentQr, dto, manager);
       }
 
       paymentQr.data = dto;
       paymentQr.status = PaymentStatusEnum.PAID;
-      await queryRunner.manager.save(paymentQr);
+      await manager.save(paymentQr);
       await queryRunner.commitTransaction();
+
+      if (soldTicket) this.ticketsService.notifyTicketSold(soldTicket);
     } catch (error) {
       await queryRunner.rollbackTransaction();
       throw error;
     } finally {
       await queryRunner.release();
     }
+  }
+
+  //? ============================================================================================== */
+
+  //! devuelve el ticket si quedó vendido (para mandar el mail después del commit), o null si fue
+  //! un pago tardío
+  private async processTicketPayment(
+    paymentQr: PaymentQR,
+    dto: QrCallbackResponse,
+    manager: EntityManager,
+  ): Promise<Ticket | null> {
+    //! withDeleted: un ticket vencido o cancelado queda con soft-delete y sin esto no aparecía,
+    //! el pago se marcaba PAID sin ticket y sin rastro
+    const ticket = await manager
+      .createQueryBuilder(Ticket, 'ticket')
+      .withDeleted()
+      .setLock('pessimistic_write', undefined, ['ticket'])
+      .leftJoinAndSelect('ticket.buyer', 'buyer')
+      .leftJoinAndSelect('ticket.travelSeats', 'travelSeats')
+      .where('ticket.paymentQrId = :paymentQrId', {
+        paymentQrId: paymentQr.id,
+      })
+      .getOne();
+
+    const isPayable =
+      !!ticket &&
+      paymentQr.status === PaymentStatusEnum.PENDING &&
+      [TicketStatus.RESERVED, TicketStatus.PENDING_PAYMENT].includes(
+        ticket.status,
+      );
+
+    if (isPayable) {
+      return await this.ticketsService.confirmWithManager(ticket, manager);
+    }
+
+    await this.refundLatePayment(paymentQr, ticket, dto, manager);
+    return null;
+  }
+
+  //? ============================================================================================== */
+
+  //! pago tardío: el QR se pagó cuando el ticket ya había vencido o se había cancelado.
+  //! Decisión del usuario (2026-11-26): app → se devuelve el monto a la wallet del comprador;
+  //! oficina, sin comprador o cuenta eliminada → solo log para devolverlo a mano
+  private async refundLatePayment(
+    paymentQr: PaymentQR,
+    ticket: Ticket | null,
+    dto: QrCallbackResponse,
+    manager: EntityManager,
+  ) {
+    const reference = `ticket ${ticket?.id ?? '?'} (${paymentQr.IdCorrelation}, ${paymentQr.amount} Bs, status ${ticket?.status ?? 'not found'})`;
+
+    const buyer =
+      ticket?.type === TicketType.IN_APP &&
+      ticket.buyer &&
+      !ticket.buyer.accountDeletedAt
+        ? ticket.buyer
+        : null;
+
+    if (!ticket || !buyer) {
+      this.logger.error(`Late QR payment needs a manual refund: ${reference}`);
+      return;
+    }
+
+    await this.walletService.creditFromRecharge({
+      customer: buyer,
+      amount: Number(paymentQr.amount),
+      correlationId: paymentQr.IdCorrelation,
+      paymentData: dto,
+      paymentQr,
+      manager,
+      reason: 'late_ticket_payment',
+      ticketId: ticket.id,
+    });
+
+    this.logger.warn(
+      `Late QR payment refunded to customer ${buyer.id} wallet: ${reference}`,
+    );
+  }
+
+  //? ============================================================================================== */
+
+  //! devuelve false si el aviso no trae a quién acreditar (se hace rollback y queda PENDING)
+  private async processRecharge(
+    paymentQr: PaymentQR,
+    dto: QrCallbackResponse,
+    manager: EntityManager,
+  ): Promise<boolean> {
+    const customerRechargeCollectors = (dto.Collectors ?? []).filter(
+      (c) => c.Name === CUSTOMER_RECHARGE_COLLECTOR,
+    );
+
+    if (customerRechargeCollectors.length === 0) {
+      this.logger.error(
+        `Recharge callback without customer collectors: ${paymentQr.IdCorrelation}`,
+      );
+      return false;
+    }
+
+    const failures: string[] = [];
+
+    for (const collector of customerRechargeCollectors) {
+      const customerData = this.parseRechargeCollector(collector);
+
+      if (!customerData) {
+        failures.push(`${collector.Parameter}: invalid collector data`);
+        continue;
+      }
+
+      const { customerId, amount } = customerData;
+
+      //! si eliminó su cuenta después de generar el QR, no se le acredita (igual que antes con el soft delete)
+      const customer = await manager.findOne(Customer, {
+        where: { id: customerId, accountDeletedAt: IsNull() },
+      });
+
+      if (!customer) {
+        failures.push(`customer ${customerId}: not found`);
+        continue;
+      }
+
+      try {
+        await this.walletService.creditFromRecharge({
+          customer,
+          amount,
+          correlationId: paymentQr.IdCorrelation,
+          paymentData: dto,
+          manager,
+          paymentQr,
+        });
+      } catch (error) {
+        failures.push(
+          `customer ${customerId}: ${error instanceof Error ? error.message : String(error)}`,
+        );
+      }
+    }
+
+    //! los que fallan no frenan al resto: el pago se marca PAID igual y se acredita a mano
+    if (failures.length > 0) {
+      this.logger.error(
+        `Recharge ${paymentQr.IdCorrelation} with failed credits: ${failures.join(' | ')}`,
+      );
+    }
+
+    return true;
+  }
+
+  //? ============================================================================================== */
+
+  private parseRechargeCollector(
+    collector: Collector,
+  ): { customerId: number; amount: number } | null {
+    try {
+      const data = JSON.parse(collector.Value) as {
+        customerId?: unknown;
+        amount?: unknown;
+      };
+      const customerId = Number(data.customerId);
+      const amount = Number(data.amount);
+
+      if (!Number.isFinite(customerId) || !Number.isFinite(amount)) return null;
+      return { customerId, amount };
+    } catch {
+      return null;
+    }
+  }
+
+  //* ============================================================================================== */
+
+  //! el monto lo fija el QR, así que no debería diferir nunca. Si difiere solo se registra (el pago
+  //! ya entró al banco y frenarlo dejaría al cliente sin ticket ni saldo). Con QR_TEST_AMOUNT el
+  //! QR se genera por el monto de prueba y no se compara
+  private logAmountMismatch(paymentQr: PaymentQR, dto: QrCallbackResponse) {
+    if (envs.QR_TEST_AMOUNT > 0) return;
+
+    const expectedCents = Math.round(Number(paymentQr.amount) * 100);
+    const paidCents = Math.round(Number(dto.Amount) * 100);
+
+    if (expectedCents !== paidCents) {
+      this.logger.error(
+        `QR ${paymentQr.IdCorrelation} paid ${dto.Amount} Bs but ${paymentQr.amount} Bs were expected`,
+      );
+    }
+  }
+
+  //* ============================================================================================== */
+
+  //! customer: solo sus tickets de la app. User del panel: solo tickets de oficina de su empresa
+  private canAccessTicket(ticket: Ticket, principal: Principal): boolean {
+    if (principal.type === LoginType.customer) {
+      return (
+        ticket.type === TicketType.IN_APP &&
+        ticket.buyer?.id === principal.customer.id
+      );
+    }
+
+    const companyId =
+      principal.user.company?.id ?? principal.user.office?.company?.id;
+
+    return (
+      ticket.type === TicketType.IN_OFFICE &&
+      !!companyId &&
+      ticket.travel?.company?.id === companyId
+    );
+  }
+
+  //* ============================================================================================== */
+
+  private describeError(error: unknown): string {
+    if (error instanceof BcpQrError) {
+      return `state=${error.state} message=${error.message} details=${JSON.stringify(error.details)}`;
+    }
+    return error instanceof Error ? error.message : String(error);
   }
 
   //* ============================================================================================== */
@@ -480,6 +739,8 @@ export class PaymentsService {
 
   //* ============================================================================================== */
 
+  //! el QR vence en el banco 2 minutos antes que la reserva: así no se puede pagar un ticket
+  //! que ya venció (los pagos tardíos que igual lleguen los atiende refundLatePayment)
   private formatExpirationForBcp(): string {
     const TWO_MINUTES = 2;
     const minutes = envs.RESERVATION_QR_EXPIRE_MINUTES - TWO_MINUTES;

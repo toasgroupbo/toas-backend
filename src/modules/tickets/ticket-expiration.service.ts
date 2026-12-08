@@ -1,125 +1,76 @@
+// Nest framework
 import { Injectable } from '@nestjs/common';
-import { DataSource, EntityManager, In, LessThan } from 'typeorm';
 
+// Librerías externas
+import { EntityManager, In } from 'typeorm';
+
+// Tipos (interfaces + enums)
 import { SeatStatus } from 'src/common/enums';
-import { TicketStatus, TicketType } from './enums';
-import { TravelStatus } from '../travels/enums/travel-status.enum';
+import { TicketStatus } from './enums';
 
-import { WalletService } from '../wallet/wallet.service';
-import { PenaltiesService } from '../customers/penalties.service';
-
+// Entidades
 import { Ticket } from './entities/ticket.entity';
+
+// Servicios / helpers
+import { WalletService } from '../wallet/wallet.service';
 
 @Injectable()
 export class TicketExpirationService {
-  constructor(
-    private readonly dataSource: DataSource,
-
-    private readonly walletService: WalletService,
-    private readonly penaltyService: PenaltiesService,
-  ) {}
+  constructor(private readonly walletService: WalletService) {}
 
   //? ============================================================================================== */
   //?                           ExpireTravelIfNeeded                                                 */
   //? ============================================================================================== */
 
+  //! no hay cron: las reservas vencidas se liberan "a demanda", cada vez que se lee o se vende un viaje
   async expireTravelIfNeeded(travelId: number, manager: EntityManager) {
-    const internalManager = manager ?? this.dataSource.manager;
+    //! lock de los tickets vencidos (sin joins) antes de tocarlos: si justo llega el pago de uno,
+    //! el callback del QR (que también lo bloquea) espera, o este lo ve ya SOLD y no lo vence.
+    //! Antes un pago que llegaba en ese instante podía quedar pisado como EXPIRED
+    const locked = await manager
+      .createQueryBuilder(Ticket, 'ticket')
+      .setLock('pessimistic_write')
+      .select('ticket.id')
+      .where('ticket.travelId = :travelId', { travelId })
+      .andWhere('ticket.status IN (:...statuses)', {
+        statuses: [TicketStatus.RESERVED, TicketStatus.PENDING_PAYMENT],
+      })
+      .andWhere('ticket.reserve_expiresAt < NOW()')
+      .getMany();
 
-    const expiredTickets = await internalManager.find(Ticket, {
+    if (!locked.length) return;
+
+    const expiredTickets = await manager.find(Ticket, {
       where: {
-        travel: { id: travelId },
+        id: In(locked.map((t) => t.id)),
         status: In([TicketStatus.RESERVED, TicketStatus.PENDING_PAYMENT]),
-        reserve_expiresAt: LessThan(new Date()),
       },
       relations: { travelSeats: true, buyer: true },
     });
 
-    let expiredCount = 0;
-
     for (const ticket of expiredTickets) {
-      //! wallet
-
       if (Number(ticket.wallet_amount) > 0 && ticket.buyer) {
         await this.walletService.restoreCreditsFromExpiredTicket(
           ticket,
           ticket.buyer,
-          internalManager,
+          manager,
         );
       }
-      //! wallet
-
-      ticket.status = TicketStatus.EXPIRED;
-      ticket.deletedAt = new Date();
 
       for (const seat of ticket.travelSeats) {
         seat.status = SeatStatus.AVAILABLE;
         seat.ticket = null;
         seat.price = '0';
         seat.passenger = null;
-        await internalManager.save(seat);
       }
+      await manager.save(ticket.travelSeats);
 
-      await internalManager.save(ticket);
-      expiredCount++;
+      //! update y no save(ticket): con el cascade de travelSeats, save() volvía a enganchar
+      //! los asientos recién liberados al ticket vencido
+      await manager.update(Ticket, ticket.id, {
+        status: TicketStatus.EXPIRED,
+        deletedAt: new Date(),
+      });
     }
   }
-
-  //? ============================================================================================== */
-  //?                                   Expire_Batch                                                 */
-  //? ============================================================================================== */
-
-  /*  async expireBatch(limit: number = 100) {
-    const queryRunner = this.dataSource.createQueryRunner();
-    await queryRunner.connect();
-    await queryRunner.startTransaction();
-
-    try {
-      const expiredTickets = await queryRunner.manager
-        .createQueryBuilder(Ticket, 'ticket')
-        .leftJoinAndSelect('ticket.travelSeats', 'travelSeats')
-        .leftJoinAndSelect('ticket.buyer', 'buyer')
-        .leftJoin('ticket.travel', 'travel')
-        .where('ticket.status = :status', { status: TicketStatus.RESERVED })
-        .andWhere('ticket.reserve_expiresAt < NOW()')
-        .andWhere('travel.travel_status = :active', {
-          active: TravelStatus.ACTIVE,
-        })
-        .take(limit)
-        .getMany();
-
-      let expiredCount = 0;
-
-      for (const ticket of expiredTickets) {
-        ticket.status = TicketStatus.EXPIRED;
-        ticket.reserve_expiresAt = null;
-
-        for (const seat of ticket.travelSeats) {
-          seat.status = SeatStatus.AVAILABLE;
-          seat.ticket = null;
-          seat.price = '0';
-          seat.passenger = null;
-          await queryRunner.manager.save(seat);
-        }
-
-        if (ticket.type === TicketType.IN_APP && ticket.buyer) {
-          await this.penaltyService.registerFailure(
-            ticket.buyer,
-            queryRunner.manager,
-          );
-        }
-
-        await queryRunner.manager.save(ticket);
-        expiredCount++;
-      }
-
-      await queryRunner.commitTransaction();
-      return expiredCount;
-    } catch (error) {
-      await queryRunner.rollbackTransaction();
-      throw error;
-    } finally {
-      await queryRunner.release();
-    }
-  } */
 }

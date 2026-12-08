@@ -1,6 +1,11 @@
-import { Injectable, UnauthorizedException } from '@nestjs/common';
+import {
+  Injectable,
+  NotFoundException,
+  UnauthorizedException,
+} from '@nestjs/common';
 import { PassportStrategy } from '@nestjs/passport';
 import { ExtractJwt, Strategy } from 'passport-jwt';
+import type { Request } from 'express';
 
 import { envs } from '../../config/environments/environments';
 
@@ -9,6 +14,9 @@ import { IJwtPayload } from '../interfaces/jwt-payload.interface';
 
 import { UsersService } from '../../modules/users/users.service';
 import { CustomersService } from '../../modules/customers/customers.service';
+
+//! los decorators GetUser/GetCustomer/GetPrincipal leen req.userType
+type AuthRequest = Request & { userType?: LoginType };
 
 @Injectable()
 export class JwtStrategy extends PassportStrategy(Strategy) {
@@ -23,7 +31,7 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
     });
   }
 
-  async validate(req: Request, jwtPayload: IJwtPayload) {
+  async validate(req: AuthRequest, jwtPayload: IJwtPayload) {
     const { id, type } = jwtPayload;
 
     const token = ExtractJwt.fromAuthHeaderAsBearerToken()(req);
@@ -31,12 +39,19 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
     //! invitado: sin fila en BD ni sesión única (cada invitado tiene su propio token).
     //! solo pasa por los endpoints con CustomerOrGuestGuard; el resto lo rechaza
     if (type === LoginType.guest) {
-      (req as any).userType = type;
+      req.userType = type;
       return { isGuest: true };
     }
 
     if (type === LoginType.user) {
-      const userForLogin = await this.userService.findOneForLogin(id);
+      //! findOneForLogin lanza 404 si el user fue deshabilitado o borrado: tiene que ser 401 para
+      //! que el front lo mande al login (antes recibía 404 en cada pedido y quedaba trabado)
+      const userForLogin = await this.userService
+        .findOneForLogin(id)
+        .catch((error: unknown) => {
+          if (error instanceof NotFoundException) return null;
+          throw error;
+        });
       if (!userForLogin)
         throw new UnauthorizedException('Token inválido (user)');
 
@@ -47,13 +62,18 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
       }
 
       const fullUser = await this.userService.findOne(id);
-      (req as any).userType = type;
+      req.userType = type;
 
       return fullUser;
     }
 
     if (type === LoginType.customer) {
-      const customer = await this.customerService.findOneForLogin(id);
+      const customer = await this.customerService
+        .findOneForLogin(id)
+        .catch((error: unknown) => {
+          if (error instanceof NotFoundException) return null;
+          throw error;
+        });
       if (!customer)
         throw new UnauthorizedException('Token inválido (customer)');
       if (customer.sessionToken !== token) {
@@ -63,7 +83,7 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
       }
 
       const fullCustomer = await this.customerService.findOne(id);
-      (req as any).userType = type;
+      req.userType = type;
 
       return fullCustomer;
     }

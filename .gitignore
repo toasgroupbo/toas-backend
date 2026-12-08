@@ -70,3 +70,11 @@ report.[0-9]*.[0-9]*.[0-9]*.[0-9]*.json
 
 # Documentación interna para el frontend (se comparte por fuera, no se sube)
 docs/
+
+# Claude Code: configuración local y skills, no se suben al repo
+/.claude
+/.agents
+skills-lock.json
+
+# instrucciones de Claude Code: solo local, no se suben al repo
+/CLAUDE.md

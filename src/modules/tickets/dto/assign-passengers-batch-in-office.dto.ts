@@ -1,7 +1,15 @@
+// Librerías externas
 import { ApiProperty } from '@nestjs/swagger';
-import { IsNumber, ValidateNested } from 'class-validator';
+import {
+  IsArray,
+  IsNumber,
+  ArrayUnique,
+  ArrayNotEmpty,
+  ValidateNested,
+} from 'class-validator';
 import { Type } from 'class-transformer';
 
+// DTOs
 import { PassengerSeatBatchDto } from './assign-passengers-batch-in-app.dto';
 
 //? ============================================================================================== */
@@ -14,6 +22,9 @@ export class AssignPassengersBatchInOfficeDto {
   ticketId: number;
 
   @ApiProperty({ type: [PassengerSeatBatchDto] })
+  @IsArray()
+  @ArrayNotEmpty()
+  @ArrayUnique((p: PassengerSeatBatchDto) => p.seatId)
   @ValidateNested({ each: true })
   @Type(() => PassengerSeatBatchDto)
   passengers: PassengerSeatBatchDto[];

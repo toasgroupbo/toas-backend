@@ -1,3 +1,4 @@
+// Nest framework
 import {
   Get,
   Post,
@@ -10,11 +11,14 @@ import {
 } from '@nestjs/common';
 import { ApiBearerAuth, ApiQuery, ApiTags } from '@nestjs/swagger';
 
-import { Auth, GetCompany, Resource } from 'src/auth/decorators';
+// Tipos (interfaces + enums)
 import { ValidPermissions, ValidResourses } from 'src/common/enums';
 
+// DTOs
 import { CreateRouteDto, UpdateRouteDto } from './dto';
 
+// Servicios / helpers
+import { Auth, GetCompany, Resource } from 'src/auth/decorators';
 import { RoutesService } from './routes.service';
 
 //!
@@ -34,9 +38,10 @@ export class RoutesController {
   //!
   @Auth(ValidPermissions.CREATE)
   //!
+  @ApiQuery({ name: 'companyId', required: false, type: Number }) //! GetCompany
   @Post()
-  create(@Body() dto: CreateRouteDto) {
-    return this.routesService.create(dto);
+  create(@Body() dto: CreateRouteDto, @GetCompany() companyId: number) {
+    return this.routesService.create(dto, companyId);
   }
 
   //? ============================================================================================== */

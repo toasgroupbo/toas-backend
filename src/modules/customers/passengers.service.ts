@@ -1,11 +1,19 @@
+// Nest framework
 import { Injectable, NotFoundException } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
+
+// Librerías externas
 import { EntityManager, Repository } from 'typeorm';
 
-import { handleDBExceptions } from 'src/common/helpers/handleDBExceptions';
-
+// Entidades
 import { Customer } from './entities/customer.entity';
 import { Passenger } from './entities/passenger.entity';
+
+// Servicios / helpers
+import { handleDBExceptions } from 'src/common/helpers/handleDBExceptions';
+
+//! máximo de pasajeros guardados por cliente: al pasarse se desvincula el más viejo
+const MAX_PASSENGERS_PER_CUSTOMER = 10;
 
 @Injectable()
 export class PassengersService {
@@ -18,66 +26,43 @@ export class PassengersService {
   //?                                   Create_Base                                                  */
   //? ============================================================================================== */
 
+  //! busca o crea el pasajero por CI (compartido entre oficina y app) y, si viene un customer,
+  //! lo guarda en su lista de pasajeros
   async createBase(
     dto: { fullName: string; ci: string },
     manager: EntityManager,
     customer?: Customer,
   ): Promise<Passenger> {
-    const repository = manager.getRepository(Passenger);
-    const entityManager = manager; //?? repository.manager;
-
     try {
-      // Buscar passenger por CI (común para ambos flujos)
-      let passenger = await repository.findOne({
-        where: { ci: dto.ci },
-      });
-
-      if (passenger && passenger.fullName !== dto.fullName) {
-        passenger.fullName = dto.fullName;
-        await repository.save(passenger);
-      }
+      const passenger = await this.findOrCreateByCi(dto, manager);
 
       //  =========================
       //  OFFICE (sin customer)
-      // =========================
+      //  =========================
 
-      if (!customer) {
-        if (!passenger) {
-          passenger = repository.create({
-            fullName: dto.fullName,
-            ci: dto.ci,
-          });
-
-          await repository.save(passenger);
-        }
-
-        return passenger;
-      }
+      if (!customer) return passenger;
 
       //  =========================
       //  APP (con customer)
       //  =========================
 
-      const customerWithPassengers = await entityManager.findOne(Customer, {
+      const customerWithPassengers = await manager.findOne(Customer, {
         where: { id: customer.id },
         relations: { passengers: true },
       });
 
       if (!customerWithPassengers) {
-        throw new Error('Customer not found');
+        throw new NotFoundException('Customer not found');
       }
 
-      // Verificar si ya está vinculado
       const alreadyLinked = customerWithPassengers.passengers.some(
         (p) => p.ci === dto.ci,
       );
+      if (alreadyLinked) return passenger;
 
-      if (alreadyLinked) {
-        return passenger!;
-      }
-
-      // Validar límite
-      if (customerWithPassengers.passengers.length >= 10) {
+      if (
+        customerWithPassengers.passengers.length >= MAX_PASSENGERS_PER_CUSTOMER
+      ) {
         const oldestPassenger = customerWithPassengers.passengers.sort(
           (a, b) => a.createdAt.getTime() - b.createdAt.getTime(),
         )[0];
@@ -88,20 +73,8 @@ export class PassengersService {
           );
       }
 
-      // Crear si no existe
-      if (!passenger) {
-        passenger = repository.create({
-          fullName: dto.fullName,
-          ci: dto.ci,
-        });
-
-        await repository.save(passenger);
-      }
-
-      // Relacionar
       customerWithPassengers.passengers.push(passenger);
-
-      await entityManager.save(Customer, customerWithPassengers);
+      await manager.save(Customer, customerWithPassengers);
 
       return passenger;
     } catch (error) {
@@ -110,78 +83,41 @@ export class PassengersService {
     }
   }
 
-  /*  async createBase(
+  //* ============================================================================================== */
+
+  //! INSERT ... ON CONFLICT DO NOTHING (ci es unique): si dos ventas guardan a la vez el mismo
+  //! CI nuevo (dos clientes, o un cliente y un cajero), la segunda ya no falla con 409
+  //! "Key (ci)=... already exists": espera a la primera y usa el pasajero que creó
+  private async findOrCreateByCi(
     dto: { fullName: string; ci: string },
-    customer: Customer,
-    manager?: EntityManager,
+    manager: EntityManager,
   ): Promise<Passenger> {
-    const repository = manager
-      ? manager.getRepository(Passenger)
-      : this.passengerRepository;
+    const repository = manager.getRepository(Passenger);
 
-    const entityManager = manager ?? repository.manager;
+    let passenger = await repository.findOne({ where: { ci: dto.ci } });
 
-    try {
-      // Buscar passenger por CI
-      let passenger = await repository.findOne({
-        where: { ci: dto.ci },
-      });
+    if (!passenger) {
+      await repository
+        .createQueryBuilder()
+        .insert()
+        .into(Passenger)
+        .values({ fullName: dto.fullName, ci: dto.ci })
+        .orIgnore()
+        .execute();
 
-      // Obtener customer con pasajeros actuales
-      const customerWithPassengers = await entityManager.findOne(Customer, {
-        where: { id: customer.id },
-        relations: { passengers: true },
-      });
-
-      if (!customerWithPassengers) {
-        throw new Error('Customer not found');
-      }
-
-      // Verificar si ya está vinculado
-      const alreadyLinked = customerWithPassengers.passengers.some(
-        (p) => p.ci === dto.ci,
-      );
-
-      if (alreadyLinked) {
-        return passenger!;
-      }
-
-      // Validar límite ANTES de agregar
-      if (customerWithPassengers.passengers.length >= 10) {
-        const oldestPassenger = customerWithPassengers.passengers.sort(
-          (a, b) => a.createdAt.getTime() - b.createdAt.getTime(),
-        )[0];
-
-        customerWithPassengers.passengers =
-          customerWithPassengers.passengers.filter(
-            (p) => p.id !== oldestPassenger.id,
-          );
-      }
-
-      // Si no existe passenger, crearlo
-      if (!passenger) {
-        passenger = repository.create({
-          fullName: dto.fullName,
-          ci: dto.ci,
-        });
-
-        await repository.save(passenger);
-      }
-
-      // Agregar relación DESDE EL OWNER
-      customerWithPassengers.passengers.push(passenger);
-
-      await entityManager.save(Customer, customerWithPassengers);
-
-      return passenger;
-    } catch (error) {
-      handleDBExceptions(error);
-      throw error;
+      passenger = await repository.findOneOrFail({ where: { ci: dto.ci } });
     }
-  } */
+
+    if (passenger.fullName !== dto.fullName) {
+      passenger.fullName = dto.fullName;
+      await repository.save(passenger);
+    }
+
+    return passenger;
+  }
 
   //? ============================================================================================== */
-  //?                                        FindAll                                                 */
+  //?                                        FindOne                                                 */
   //? ============================================================================================== */
 
   async findOne(ci: string) {

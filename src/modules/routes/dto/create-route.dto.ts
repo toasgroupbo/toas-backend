@@ -1,10 +1,14 @@
+// Nest framework
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
+
+// Librerías externas
 import {
-  IsArray,
+  Min,
   IsInt,
-  IsNumber,
-  IsOptional,
+  IsArray,
   IsString,
+  IsOptional,
+  IsPositive,
 } from 'class-validator';
 
 export class CreateRouteDto {
@@ -20,7 +24,7 @@ export class CreateRouteDto {
     example: 5,
   })
   @IsInt()
-  @IsNumber()
+  @Min(1)
   travel_hours: number;
 
   //* ============================================================================================== */
@@ -28,16 +32,18 @@ export class CreateRouteDto {
   //* ============================================================================================== */
 
   @ApiProperty({
-    description: 'Office ID',
+    description: 'Office ID (de la empresa)',
     example: 1,
   })
-  @IsNumber()
+  @IsInt()
+  @IsPositive()
   officeOriginId: number;
 
   @ApiProperty({
-    description: 'Office ID',
+    description: 'Office ID (de la empresa)',
     example: 2,
   })
-  @IsNumber()
+  @IsInt()
+  @IsPositive()
   officeDestinationId: number;
 }

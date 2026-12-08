@@ -31,6 +31,11 @@ export class Commission {
   @Column({ type: 'timestamptz' })
   departure_time: Date;
 
+  //! foto del nombre de la empresa al generar la comisión: si la empresa se renombra, el historial
+  //! no cambia. Las comisiones viejas se llenan con docs/backend/commissions-company-name.sql
+  @Column('text', { nullable: true })
+  company_name?: string | null;
+
   @CreateDateColumn({ type: 'timestamptz' })
   createdAt: Date;
 

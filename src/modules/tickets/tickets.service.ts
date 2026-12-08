@@ -1,18 +1,30 @@
+// Nest framework
 import {
+  Logger,
   Injectable,
   NotFoundException,
+  ForbiddenException,
   BadRequestException,
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { Not, DataSource, Repository, EntityManager } from 'typeorm';
 
-import { envs } from 'src/config/environments/environments';
-import { handleDBExceptions } from 'src/common/helpers/handleDBExceptions';
+// Librerías externas
+import {
+  DataSource,
+  Repository,
+  EntityManager,
+  FindOptionsWhere,
+} from 'typeorm';
 
+// Tipos (interfaces + enums)
 import { SeatStatus } from 'src/common/enums';
 import { TravelStatus } from '../travels/enums';
 import { PaymentType, TicketStatus, TicketType } from './enums';
 
+// Constantes
+import { envs } from 'src/config/environments/environments';
+
+// DTOs
 import {
   BillingDto,
   CreateTicketInAppDto,
@@ -21,6 +33,17 @@ import {
 import { PassengerSeatBatchDto } from './dto/assign-passengers-batch-in-app.dto';
 import { TicketForCashierFilterDto } from './pagination/ticket-for-cashier-pagination.dto';
 
+// Entidades
+import { Ticket } from './entities/ticket.entity';
+import { Billing } from './entities/billing.entity';
+import { User } from '../users/entities/user.entity';
+import { Travel } from '../travels/entities/travel.entity';
+import { Penalty } from '../customers/entities/penalty.entity';
+import { Customer } from '../customers/entities/customer.entity';
+import { TravelSeat } from '../travels/entities/travel-seat.entity';
+
+// Servicios / helpers
+import { handleDBExceptions } from 'src/common/helpers/handleDBExceptions';
 import { MailService } from 'src/mail/mail.service';
 import { WalletService } from '../wallet/wallet.service';
 import { PassengersService } from '../customers/passengers.service';
@@ -31,16 +54,10 @@ import {
   buildTravelSnapshot,
 } from './helpers/ticket-snapshots.helper';
 
-import { Ticket } from './entities/ticket.entity';
-import { Billing } from './entities/billing.entity';
-import { User } from '../users/entities/user.entity';
-import { Travel } from '../travels/entities/travel.entity';
-import { Penalty } from '../customers/entities/penalty.entity';
-import { Customer } from '../customers/entities/customer.entity';
-import { TravelSeat } from '../travels/entities/travel-seat.entity';
-
 @Injectable()
 export class TicketsService {
+  private readonly logger = new Logger(TicketsService.name);
+
   constructor(
     @InjectRepository(Ticket)
     private readonly ticketRepository: Repository<Ticket>,
@@ -99,11 +116,16 @@ export class TicketsService {
           billing,
         );
 
+      //! comisión de la app: UNA por compra (sobre el precio promedio de un asiento), no una
+      //! por asiento. Es a propósito (confirmado 2026-11-26): comprar 3 asientos no triplica la comisión
       const commissionPercentage =
         type === TicketType.IN_APP ? (travel.company?.commission_app ?? 0) : 0;
       const avgSeatPrice =
         seats.length > 0 ? totalPrice / seats.length : totalPrice;
-      const commission = (avgSeatPrice * commissionPercentage) / 100;
+      //! redondeada a centavos ANTES de sumarla: la columna guarda 2 decimales y, si el total se
+      //! armaba con la comisión sin redondear, al cerrar el viaje (qr + wallet - commission) el
+      //! neto del owner podía quedar 1 centavo corrido
+      const commission = Math.round(avgSeatPrice * commissionPercentage) / 100;
       const totalTicketAmount = totalPrice + commission;
 
       //! se calcula los montos totales de qr y wallet
@@ -143,7 +165,7 @@ export class TicketsService {
         travelSeats: seatsWithPrices,
         reserve_expiresAt: this.getReservationExpiry(),
         payment_type: paymentType,
-        commission: commission.toString(),
+        commission: commission.toFixed(2),
 
         total_price: totalPrice.toFixed(2),
         wallet_amount: walletAmount.toFixed(2),
@@ -157,6 +179,51 @@ export class TicketsService {
     } catch (error) {
       handleDBExceptions(error);
     }
+  }
+
+  //? ============================================================================================== */
+
+  //! viaje en el que se puede vender. companyId: el cajero solo vende en viajes de su empresa.
+  //! beforeDeparture: la app no vende con el viaje ya salido (el cajero sí, p. ej. en ruta)
+  async findActiveTravel(
+    travelId: number,
+    manager: EntityManager,
+    options: { companyId?: number; beforeDeparture?: boolean } = {},
+  ): Promise<Travel> {
+    const { companyId, beforeDeparture = false } = options;
+
+    //! FOR SHARE del viaje (sin joins) hasta el fin de la compra: el cierre y la cancelación lo
+    //! bloquean FOR UPDATE, así que esperan a que termine la compra (y la compra espera al cierre
+    //! y después lo ve CLOSED). Antes podía quedar una reserva viva en un viaje cerrado
+    await manager
+      .createQueryBuilder(Travel, 'travel')
+      .setLock('pessimistic_read')
+      .where('travel.id = :travelId', { travelId })
+      .getOne();
+
+    const travel = await manager.findOne(Travel, {
+      where: {
+        id: travelId,
+        ...(companyId && { company: { id: companyId } }),
+      },
+      relations: { bus: true, company: true },
+    });
+
+    if (!travel) {
+      throw new NotFoundException(`Travel with ID ${travelId} not found`);
+    }
+    if (travel.travel_status !== TravelStatus.ACTIVE) {
+      throw new BadRequestException(`Travel ${travelId} is not active`);
+    }
+    if (travel.enabled === false) {
+      throw new BadRequestException(`Travel ${travelId} is not enabled`);
+    }
+    if (beforeDeparture && new Date() >= new Date(travel.departure_time)) {
+      throw new BadRequestException(
+        `This travel is no longer available for app operations`,
+      );
+    }
+    return travel;
   }
 
   //? ============================================================================================== */
@@ -279,6 +346,7 @@ export class TicketsService {
 
   //? ============================================================================================== */
 
+  //! selection.price solo llega del cajero (el DTO de la app no tiene price y forbidNonWhitelisted lo rechaza)
   private resolveSeatPrice(
     selection: { seatId: string; price?: string } | undefined,
     seat: TravelSeat,
@@ -296,23 +364,35 @@ export class TicketsService {
       ? Number(travel.price_deck_2 || travel.price_deck_1)
       : Number(travel.price_deck_1);
   }
+
   //? ============================================================================================== */
   //?                              Confirm_Ticket_QR                                                 */
   //? ============================================================================================== */
 
+  //! no manda el mail: quien llama tiene que llamar a notifyTicketSold DESPUÉS del commit.
+  //! Antes se mandaba acá adentro: si la transacción hacía rollback el mail ya había salido, y el
+  //! mail leía el ticket antes del commit
   async confirmWithManager(ticket: Ticket, manager: EntityManager) {
     this.applySoldState(ticket);
     await this.resetPenalty(ticket, manager);
 
     await manager.save(Ticket, ticket);
 
-    if (ticket.type === TicketType.IN_APP && ticket.buyer) {
-      this.sendPaymentConfirmationEmail(ticket.id).catch((error) => {
-        console.error(`Error sending email for ticket ${ticket.id}:`, error);
-      });
-    }
-
     return ticket;
+  }
+
+  //? ============================================================================================== */
+
+  //! mail de confirmación de compra (fire-and-forget). Llamar después del commit del pago
+  notifyTicketSold(ticket: Ticket) {
+    if (ticket.type !== TicketType.IN_APP || !ticket.buyer) return;
+
+    this.sendPaymentConfirmationEmail(ticket.id).catch((error) => {
+      this.logger.error(
+        `Error sending email for ticket ${ticket.id}`,
+        error instanceof Error ? error.stack : String(error),
+      );
+    });
   }
 
   //? ============================================================================================== */
@@ -450,39 +530,23 @@ export class TicketsService {
 
       await this.mailService.sendMail(mailDto);
     } catch (error) {
-      console.log(error);
+      this.logger.error(
+        `Error building confirmation email for ticket ${ticketId}`,
+        error instanceof Error ? error.stack : String(error),
+      );
     }
-  }
-
-  //? ============================================================================================== */
-  //?                                    Verify_QR                                                   */
-  //? ============================================================================================== */
-
-  async verifyQr(ticketId: number) {
-    const ticket = await this.ticketRepository.findOne({
-      where: { id: ticketId, status: Not(TicketStatus.CANCELLED) },
-      relations: { paymentQr: true },
-    });
-
-    if (!ticket) {
-      throw new NotFoundException(`Ticket with ID ${ticketId} not found`);
-    }
-
-    if (!ticket.paymentQr) {
-      throw new NotFoundException('QR code not found for this ticket');
-    }
-
-    return { status: ticket.paymentQr.status };
   }
 
   //? ============================================================================================== */
   //?                                        FindAll                                                 */
   //? ============================================================================================== */
 
+  //! lo usan el panel (admin/owner) y los cajeros; currentCashier solo lo manda el cajero
   async findAll(
     companyId: number,
     travelId: number,
     filters: TicketForCashierFilterDto,
+    currentCashier?: User,
   ) {
     return await this.dataSource.transaction(async (manager) => {
       await this.ticketExpirationService.expireTravelIfNeeded(
@@ -490,20 +554,13 @@ export class TicketsService {
         manager,
       );
 
-      const { status } = filters;
-      const where: any = {};
-
-      //! status
-      if (status) where.status = status;
+      const where: FindOptionsWhere<Ticket> = {
+        travel: { id: travelId, company: { id: companyId } },
+      };
+      if (filters.status) where.status = filters.status;
 
       const tickets = await manager.find(Ticket, {
-        where: {
-          ...where,
-          travel: {
-            id: travelId,
-            company: { id: companyId },
-          },
-        },
+        where,
         order: { id: 'DESC' },
         relations: {
           travel: {
@@ -527,12 +584,13 @@ export class TicketsService {
         ticket.travel.app_amount = appAmount;
       }
 
-      const { cashiers, totals } = this.buildCashierSummary(
+      const summary = this.buildCashierSummary(
         tickets,
         appAmount,
+        currentCashier,
       );
 
-      return { tickets, cashiers, totals };
+      return { tickets, ...summary };
     });
   }
 
@@ -540,7 +598,7 @@ export class TicketsService {
   //?                                        FindOne                                                 */
   //? ============================================================================================== */
 
-  async findOne(companyId: number, ticketId: number) {
+  async findOne(companyId: number, ticketId: number, currentCashier?: User) {
     return await this.dataSource.transaction(async (manager) => {
       const ticket = await manager.findOne(Ticket, {
         where: {
@@ -574,12 +632,13 @@ export class TicketsService {
       );
       ticket.travel.app_amount = appAmount;
 
-      const { cashiers, totals } = this.buildCashierSummary(
+      const summary = this.buildCashierSummary(
         [ticket],
         appAmount,
+        currentCashier,
       );
 
-      return { ticket, cashiers, totals };
+      return { ticket, ...summary };
     });
   }
 
@@ -617,7 +676,11 @@ export class TicketsService {
 
   //? ============================================================================================== */
 
-  private buildCashierSummary(tickets: Ticket[], appAmount: string) {
+  private buildCashierSummary(
+    tickets: Ticket[],
+    appAmount: string,
+    currentCashier?: User,
+  ) {
     const cashierMap = new Map<
       number,
       { cashier: User; cashTotal: number; qrTotal: number }
@@ -658,71 +721,41 @@ export class TicketsService {
       qrTotal: entry.qrTotal.toFixed(2),
     }));
 
+    const totals = {
+      totalCash: totalCash.toFixed(2),
+      totalQr: (totalQr + Number(appAmount)).toFixed(2),
+    };
+
+    if (!currentCashier) return { cashiers, totals };
+
+    const currentEntry = cashierMap.get(currentCashier.id);
+
     return {
       cashiers,
-      totals: {
-        totalCash: totalCash.toFixed(2),
-        totalQr: (totalQr + Number(appAmount)).toFixed(2),
+      currentCashier: {
+        cashier: currentEntry?.cashier ?? currentCashier,
+        cashTotal: (currentEntry?.cashTotal ?? 0).toFixed(2),
+        qrTotal: (currentEntry?.qrTotal ?? 0).toFixed(2),
       },
+      totals,
     };
   }
 
-  /* 
-  
-  
-  async findAll(
-    companyId: number,
-    travelId: number,
-    filters: TicketForCashierFilterDto,
-  ) {
-    return await this.dataSource.transaction(async (manager) => {
-      await this.ticketExpirationService.expireTravelIfNeeded(
-        travelId,
-        manager,
-      );
-
-      const { status } = filters;
-      const where: any = {};
-
-      //! status
-      if (status) where.status = status;
-
-      return await manager.find(Ticket, {
-        where: {
-          ...where,
-          travel: {
-            id: travelId,
-            company: { id: companyId },
-          },
-        },
-        order: { id: 'DESC' },
-        relations: {
-          travel: {
-            company: true,
-            route: {
-              officeOrigin: { place: true },
-              officeDestination: { place: true },
-            },
-          },
-          billing: true,
-          travelSeats: true,
-          buyer: true,
-          canceledBy: true,
-          soldBy: true,
-        },
-      });
-    });
-  }
-  */
   //? ============================================================================================== */
   //?                               Assign_Passenger                                                 */
   //? ============================================================================================== */
 
+  //! owner: el ticket tiene que ser del customer (app) o de un viaje de la empresa del cajero
   async assignPassengerBase(data: {
     passengers: PassengerSeatBatchDto[];
     ticketId: number;
     customer?: Customer;
+    companyId?: number;
   }) {
+    if (!data.customer && !data.companyId) {
+      throw new ForbiddenException('The ticket owner could not be determined');
+    }
+
     const queryRunner = this.dataSource.createQueryRunner();
     await queryRunner.connect();
     await queryRunner.startTransaction();
@@ -730,12 +763,7 @@ export class TicketsService {
     try {
       await this.expireTravelReservations(data.ticketId, queryRunner.manager);
 
-      await this.assignPassengersToSeats(
-        data.passengers,
-        data.ticketId,
-        queryRunner.manager,
-        data.customer,
-      );
+      await this.assignPassengersToSeats(data, queryRunner.manager);
 
       await queryRunner.commitTransaction();
 
@@ -754,16 +782,22 @@ export class TicketsService {
   //? ============================================================================================== */
 
   private async assignPassengersToSeats(
-    passengers: PassengerSeatBatchDto[],
-    ticketId: number,
+    data: {
+      passengers: PassengerSeatBatchDto[];
+      ticketId: number;
+      customer?: Customer;
+      companyId?: number;
+    },
     manager: EntityManager,
-    customer?: Customer,
   ): Promise<void> {
+    const { passengers, ticketId, customer, companyId } = data;
+
     for (const item of passengers) {
       const seat = await this.findAndValidateEditableSeat(
         item.seatId,
         ticketId,
         manager,
+        { customerId: customer?.id, companyId },
       );
 
       const passenger = await this.passengersService.createBase(
@@ -802,16 +836,30 @@ export class TicketsService {
     seatId: number,
     ticketId: number,
     manager: EntityManager,
+    owner: { customerId?: number; companyId?: number },
   ): Promise<TravelSeat> {
-    const seat = await manager
+    const query = manager
       .createQueryBuilder(TravelSeat, 'seat')
-      .leftJoinAndSelect('seat.ticket', 'ticket')
+      .innerJoin('seat.ticket', 'ticket')
+      .innerJoin('ticket.travel', 'travel')
       .where('seat.id = :seatId', { seatId })
       .andWhere('ticket.id = :ticketId', { ticketId })
       .andWhere('ticket.status = :status', {
         status: TicketStatus.RESERVED,
-      })
-      .getOne();
+      });
+
+    if (owner.customerId) {
+      query.andWhere('ticket.buyerId = :buyerId', {
+        buyerId: owner.customerId,
+      });
+    }
+    if (owner.companyId) {
+      query.andWhere('travel.companyId = :companyId', {
+        companyId: owner.companyId,
+      });
+    }
+
+    const seat = await query.getOne();
 
     if (!seat) {
       throw new BadRequestException(

@@ -31,9 +31,9 @@ export class CreateOwnerDto {
 
   @ApiProperty({
     type: () => CreateBankAccountDto,
-    description: 'bank account of the company',
+    description: 'bank account of the owner',
   })
-  @ValidateNested({ each: true })
+  @ValidateNested()
   @Type(() => CreateBankAccountDto)
   bankAccount: CreateBankAccountDto;
 

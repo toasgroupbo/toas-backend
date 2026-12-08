@@ -1,9 +1,12 @@
+// Nest framework
 import { Get, Param, Controller } from '@nestjs/common';
 import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
 
-import { Auth, Resource } from 'src/auth/decorators';
+// Tipos (interfaces + enums)
 import { ValidPermissions, ValidResourses } from 'src/common/enums';
 
+// Servicios / helpers
+import { Auth, Resource } from 'src/auth/decorators';
 import { CustomersForCashierService } from './customers-for-cashiers.service';
 
 //!

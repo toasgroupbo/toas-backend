@@ -1,4 +1,7 @@
+// Nest framework
 import { Module } from '@nestjs/common';
+
+// Servicios / helpers
 import { FilesService } from './files.service';
 import { FilesController } from './files.controller';
 

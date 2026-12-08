@@ -4,12 +4,12 @@ import {
   ForbiddenException,
   InternalServerErrorException,
 } from '@nestjs/common';
-import { User } from 'src/modules/users/entities/user.entity';
+import { AuthRequest } from '../interfaces';
 
 export const GetOffice = createParamDecorator(
   (data: unknown, ctx: ExecutionContext) => {
-    const request = ctx.switchToHttp().getRequest();
-    const user: User = request.user;
+    const request = ctx.switchToHttp().getRequest<AuthRequest>();
+    const user = request.user;
 
     if (!user) {
       throw new InternalServerErrorException('User not found in request');

@@ -1,5 +1,12 @@
+// Librerías externas
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
-import { IsNumberString, IsOptional, IsString } from 'class-validator';
+import {
+  Matches,
+  IsString,
+  IsOptional,
+  IsNotEmpty,
+  IsNumberString,
+} from 'class-validator';
 
 //! para guaradar en la entity
 export class SelectedSeatsDto {
@@ -19,11 +26,16 @@ export class SelectedSeatsDto {
 export class SeatSelectionInOfficeDto {
   @ApiProperty({ example: '1' })
   @IsString()
+  @IsNotEmpty()
   seatId: string;
 
-  @ApiPropertyOptional({ example: 45.5, required: false })
+  //! @IsNumberString acepta "-40": el Matches deja solo montos >= 0 con hasta 2 decimales
+  @ApiPropertyOptional({ example: '45.50', required: false })
   @IsOptional()
   @IsNumberString()
+  @Matches(/^\d+(\.\d{1,2})?$/, {
+    message: 'price must be a non-negative amount with up to 2 decimals',
+  })
   price?: string;
 }
 
@@ -31,5 +43,6 @@ export class SeatSelectionInOfficeDto {
 export class SeatSelectionInAppDto {
   @ApiProperty({ example: '1' })
   @IsString()
+  @IsNotEmpty()
   seatId: string;
 }

@@ -1,3 +1,4 @@
+// Nest framework
 import {
   Get,
   Post,
@@ -10,11 +11,14 @@ import {
 } from '@nestjs/common';
 import { ApiBearerAuth, ApiQuery, ApiTags } from '@nestjs/swagger';
 
-import { Auth, GetCompany, Resource } from 'src/auth/decorators';
+// Tipos (interfaces + enums)
 import { ValidPermissions, ValidResourses } from 'src/common/enums';
 
+// DTOs
 import { CreateBusDto, UpdateBusDto } from './dto';
 
+// Servicios / helpers
+import { Auth, GetCompany, Resource } from 'src/auth/decorators';
 import { BusesService } from './buses.service';
 
 //!

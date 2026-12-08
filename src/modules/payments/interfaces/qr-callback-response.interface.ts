@@ -41,5 +41,5 @@ export interface Collector {
   Name: string;
   Value: string;
   Parameter: string;
-  Paremeter: string;
+  Paremeter: string; //! así, con la errata, viene del BCP: no corregir
 }

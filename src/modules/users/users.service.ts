@@ -1,3 +1,4 @@
+// Nest framework
 import {
   Injectable,
   ConflictException,
@@ -5,15 +6,21 @@ import {
   BadRequestException,
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { In, Not, Repository } from 'typeorm';
+
+// Librerías externas
+import { In, Not, Repository, EntityManager } from 'typeorm';
 import * as bcrypt from 'bcrypt';
 
-import { handleDBExceptions } from 'src/common/helpers/handleDBExceptions';
+// Tipos (interfaces + enums)
+import { StaticRoles } from 'src/auth/enums/roles.enum';
+import { TravelStatus } from '../travels/enums';
 
+// DTOs
 import {
   CreateUserDto,
   UpdateUserDto,
   CreateUserAdminDto,
+  CurrentPasswordDto,
   UpdateUserOfficeDto,
   CreateUserCashierDto,
   UpdateUserPasswordDto,
@@ -21,15 +28,23 @@ import {
   UpdateMyPasswordDto,
 } from './dto';
 
-import { StaticRoles } from 'src/auth/enums/roles.enum';
-import { InvalidPasswordException } from 'src/auth/exceptions/invalid-password.exception';
-
-import { RolesService } from '../roles/roles.service';
-
+// Entidades
 import { User } from './entities/user.entity';
 import { Office } from '../offices/entities/office.entity';
 import { Travel } from '../travels/entities/travel.entity';
-import { TravelStatus } from '../travels/enums';
+
+// Servicios / helpers
+import { handleDBExceptions } from 'src/common/helpers/handleDBExceptions';
+import { InvalidPasswordException } from 'src/auth/exceptions/invalid-password.exception';
+import { RolesService } from '../roles/roles.service';
+
+//! roles que se manejan como cajeros (crear, editar, cambiar de oficina, listar). También los usa
+//! el reporte de ventas por cajero (reports.service)
+export const CASHIER_ROLES: StaticRoles[] = [
+  StaticRoles.CASHIER,
+  StaticRoles.CASHIER_SELLER,
+  //StaticRoles.CASHIER_OWNER,
+];
 
 @Injectable()
 export class UsersService {
@@ -55,7 +70,7 @@ export class UsersService {
         ...dto,
         rol,
       });
-      return await this.userRepository.save(newUser);
+      return this.withoutPassword(await this.userRepository.save(newUser));
     } catch (error) {
       handleDBExceptions(error);
     }
@@ -64,12 +79,19 @@ export class UsersService {
   //? ============================================================================================== */
 
   async createAppAdmin(dto: CreateUserAdminDto) {
+    //! solo roles personalizados: los admins de empresa se crean con su empresa (companies),
+    //! y un rol fijo sin empresa u oficina deja al user en un estado inválido
+    const rol = await this.rolService.findOne(dto.rol);
+    if (rol.isStatic) {
+      throw new ConflictException('Cannot assign a static role');
+    }
+
     try {
       const newUser = this.userRepository.create({
         ...dto,
         rol: { id: dto.rol },
       });
-      return await this.userRepository.save(newUser);
+      return this.withoutPassword(await this.userRepository.save(newUser));
     } catch (error) {
       handleDBExceptions(error);
     }
@@ -85,43 +107,26 @@ export class UsersService {
     });
     if (!office) throw new NotFoundException('Office not found or disabled');
 
-    //! busqueda del rol de Cashier
-    const allowedCashierRoles = [
-      StaticRoles.CASHIER,
-      StaticRoles.CASHIER_SELLER,
-      //StaticRoles.CASHIER_OWNER,
-    ];
-
     const rol = await this.rolService.findOne(rolId);
 
-    if (!allowedCashierRoles.includes(rol.name as StaticRoles)) {
+    if (!CASHIER_ROLES.includes(rol.name as StaticRoles)) {
       throw new BadRequestException('Invalid role. Must be a cashier role');
     }
 
-    if (rol.name === StaticRoles.CASHIER) {
-      const mainCashierExists = await this.userRepository.exists({
-        where: {
-          office: { id: officeId },
-          enabled: true,
-          rol: { name: StaticRoles.CASHIER },
-        },
-      });
-
-      if (mainCashierExists) {
-        throw new ConflictException(
-          'Ya existe un cajero principal habilitado en esta oficina',
-        );
-      }
-    }
-
     try {
-      const newCashier = this.userRepository.create({
-        ...data,
-        rol,
-        office: { id: officeId },
-        company: { id: companyId },
+      return await this.userRepository.manager.transaction(async (manager) => {
+        if ((rol.name as StaticRoles) === StaticRoles.CASHIER) {
+          await this.assertNoMainCashier(manager, officeId);
+        }
+
+        const newCashier = manager.create(User, {
+          ...data,
+          rol,
+          office: { id: officeId },
+          company: { id: companyId },
+        });
+        return this.withoutPassword(await manager.save(newCashier));
       });
-      return await this.userRepository.save(newCashier);
     } catch (error) {
       handleDBExceptions(error);
     }
@@ -146,9 +151,7 @@ export class UsersService {
       where: {
         company: { id: companyId },
         enabled,
-        rol: {
-          name: In([StaticRoles.CASHIER, StaticRoles.CASHIER_SELLER]),
-        },
+        rol: { name: In(CASHIER_ROLES) },
       },
       relations: { rol: true, office: true, company: true },
     });
@@ -187,9 +190,16 @@ export class UsersService {
 
   //? ============================================================================================== */
 
+  //! solo cajeros: sin el filtro de rol, un admin de empresa podía ver y editar a otro admin
+  //! de su empresa desde los endpoints de cajeros
   async findOneCashier(id: number, companyId: number) {
     const cashier = await this.userRepository.findOne({
-      where: { id, enabled: true, company: { id: companyId } },
+      where: {
+        id,
+        enabled: true,
+        company: { id: companyId },
+        rol: { name: In(CASHIER_ROLES) },
+      },
       relations: { rol: true, office: true, company: true },
     });
     if (!cashier) throw new NotFoundException('Cashier not found');
@@ -275,10 +285,11 @@ export class UsersService {
     await this.verifyPassword(actorId, currentPassword);
 
     try {
+      const { rol: rolId, ...fields } = data;
       const user = await this.findOne(id);
 
-      if (data.rol) {
-        const rol = await this.rolService.findOne(data.rol);
+      if (rolId) {
+        const rol = await this.rolService.findOne(rolId);
 
         const staticRoles: StaticRoles[] = [
           StaticRoles.SUPER_ADMIN,
@@ -295,14 +306,18 @@ export class UsersService {
         if (staticRoles.includes(user.rol.name as StaticRoles)) {
           throw new ConflictException('The User is Static');
         }
+
+        //! el rol cargado, no el id: antes la respuesta traía `rol` como número
+        user.rol = rol;
       }
 
-      Object.assign(user, data);
+      Object.assign(user, fields);
       return await this.userRepository.save(user);
     } catch (error) {
       handleDBExceptions(error);
     }
   }
+
   //? ============================================================================================== */
   //?                              Update_Cashiers                                                   */
   //? ============================================================================================== */
@@ -317,24 +332,33 @@ export class UsersService {
     await this.verifyPassword(actorId, currentPassword);
 
     try {
-      const allowedCashierRoles = [
-        StaticRoles.CASHIER,
-        StaticRoles.CASHIER_SELLER,
-        //StaticRoles.CASHIER_OWNER,
-      ];
-
+      const { rol: rolId, ...fields } = data;
       const cashier = await this.findOneCashier(id, companyId);
+      const rol = rolId ? await this.rolService.findOne(rolId) : null;
 
-      if (data.rol) {
-        const rol = await this.rolService.findOne(data.rol);
-
-        if (!allowedCashierRoles.includes(rol.name as StaticRoles)) {
-          throw new BadRequestException('Invalid role. Must be a cashier role');
-        }
+      if (rol && !CASHIER_ROLES.includes(rol.name as StaticRoles)) {
+        throw new BadRequestException('Invalid role. Must be a cashier role');
       }
 
-      Object.assign(cashier, data);
-      return await this.userRepository.save(cashier);
+      return await this.userRepository.manager.transaction(async (manager) => {
+        //! pasar a cajero principal: la oficina no puede tener otro
+        if (
+          rol &&
+          (rol.name as StaticRoles) === StaticRoles.CASHIER &&
+          cashier.office
+        ) {
+          await this.assertNoMainCashier(
+            manager,
+            cashier.office.id,
+            cashier.id,
+          );
+        }
+
+        //! el rol cargado, no el id: antes la respuesta traía `rol` como número
+        if (rol) cashier.rol = rol;
+        Object.assign(cashier, fields);
+        return await manager.save(cashier);
+      });
     } catch (error) {
       handleDBExceptions(error);
     }
@@ -395,8 +419,9 @@ export class UsersService {
 
   //* ============================================================================================== */
 
-  //! confirma la contraseña de quien hace la acción antes de editar un perfil o una contraseña
-  private async verifyPassword(userId: number, password: string) {
+  //! confirma la contraseña de quien hace la acción antes de editar un perfil o una contraseña.
+  //! Público: también lo usa el descarte de pagos (transactions)
+  async verifyPassword(userId: number, password: string) {
     const user = await this.userRepository.findOne({
       where: { id: userId, enabled: true },
       select: { id: true, password: true },
@@ -411,8 +436,11 @@ export class UsersService {
   //?                                Reset_Two_Factor                                                */
   //? ============================================================================================== */
 
-  //! para cuando un usuario pierde el celular: el admin le desactiva el 2FA y lo vuelve a configurar
-  async resetTwoFactor(id: number) {
+  //! para cuando un usuario pierde el celular: el admin le desactiva el 2FA y lo vuelve a configurar.
+  //! Quien resetea confirma con su contraseña, como en las demás ediciones sensibles
+  async resetTwoFactor(id: number, actorId: number, dto: CurrentPasswordDto) {
+    await this.verifyPassword(actorId, dto.currentPassword);
+
     const { affected } = await this.userRepository.update(
       { id },
       { isTwoFactorEnabled: false, twoFactorSecret: null },
@@ -426,23 +454,28 @@ export class UsersService {
   //?                                 Update_Office                                                  */
   //? ============================================================================================== */
 
+  //! cajero principal o vendedor; findOneCashier ya responde 404 si no es cajero
   async updateOffice(id: number, dto: UpdateUserOfficeDto, companyId: number) {
     const newOffice = await this.userRepository.manager.findOne(Office, {
       where: { id: dto.NewOfficeId, company: { id: companyId }, enabled: true },
     });
     if (!newOffice) throw new NotFoundException('Office not found or disabled');
 
+    const user = await this.findOneCashier(id, companyId);
+
     try {
-      const user = await this.findOneCashier(id, companyId);
-      if (user.rol.name !== StaticRoles.CASHIER) {
-        throw new NotFoundException('The user is not a Cashier');
-      }
+      return await this.userRepository.manager.transaction(async (manager) => {
+        //! un cajero principal no puede caer en una oficina que ya tiene uno
+        if ((user.rol.name as StaticRoles) === StaticRoles.CASHIER) {
+          await this.assertNoMainCashier(manager, newOffice.id, user.id);
+        }
 
-      Object.assign(user, {
-        office: { id: dto.NewOfficeId },
+        Object.assign(user, {
+          office: { id: dto.NewOfficeId },
+        });
+
+        return await manager.save(user);
       });
-
-      return await this.userRepository.save(user);
     } catch (error) {
       handleDBExceptions(error);
     }
@@ -455,8 +488,7 @@ export class UsersService {
   async remove(id: number) {
     const user = await this.findOne(id);
 
-    const cashierRoles = [StaticRoles.CASHIER, StaticRoles.CASHIER_SELLER];
-    const isCashier = cashierRoles.includes(user.rol.name as StaticRoles);
+    const isCashier = CASHIER_ROLES.includes(user.rol.name as StaticRoles);
 
     if (user.rol.isStatic && !isCashier) {
       throw new ConflictException('The User is Static and cannot be deleted');
@@ -483,5 +515,46 @@ export class UsersService {
       message: 'User disabled successfully',
       disabled: user,
     };
+  }
+
+  //? ============================================================================================== */
+  //?                                        Helpers                                                 */
+  //? ============================================================================================== */
+
+  //! una oficina tiene un solo cajero principal (CASHIER) habilitado. Bloquea la fila de la oficina
+  //! hasta el fin de la transacción: dos altas o movimientos a la vez ya no pasan los dos el chequeo
+  private async assertNoMainCashier(
+    manager: EntityManager,
+    officeId: number,
+    excludeUserId?: number,
+  ) {
+    await manager
+      .createQueryBuilder(Office, 'office')
+      .setLock('pessimistic_write')
+      .where('office.id = :officeId', { officeId })
+      .getOne();
+
+    const mainCashierExists = await manager.exists(User, {
+      where: {
+        office: { id: officeId },
+        enabled: true,
+        rol: { name: StaticRoles.CASHIER },
+        ...(excludeUserId ? { id: Not(excludeUserId) } : {}),
+      },
+    });
+
+    if (mainCashierExists) {
+      throw new ConflictException(
+        'Ya existe un cajero principal habilitado en esta oficina',
+      );
+    }
+  }
+
+  //* ============================================================================================== */
+
+  //! después de un save() con contraseña nueva, la entidad trae el hash: nunca devolverlo
+  private withoutPassword(user: User) {
+    const { password: _, ...userWithoutPassword } = user;
+    return userWithoutPassword;
   }
 }

@@ -28,6 +28,8 @@ import { PaymentsModule } from './modules/payments/payments.module';
 import { TransactionsModule } from './modules/transactions/transactions.module';
 import { DashboardsModule } from './modules/dashboards/dashboards.module';
 import { CommissionsModule } from './modules/commissions/commissions.module';
+import { CertificatesModule } from './modules/certificates/certificates.module';
+import { ReportsModule } from './modules/reports/reports.module';
 
 @Module({
   imports: [
@@ -42,7 +44,8 @@ import { CommissionsModule } from './modules/commissions/commissions.module';
       synchronize: true,
     }),
 
-    //! no es global: solo aplica donde se usa @UseGuards(ThrottlerGuard) (hoy auth/login/2fa)
+    //! no es global: solo aplica donde se usa @UseGuards(ThrottlerGuard) (hoy los endpoints de auth:
+    //! login, login/2fa, login/customer, 2fa/*, forgot-password y reset-password)
     ThrottlerModule.forRoot([{ ttl: 60_000, limit: 5 }]),
 
     AuthModule,
@@ -77,6 +80,10 @@ import { CommissionsModule } from './modules/commissions/commissions.module';
     DashboardsModule,
 
     CommissionsModule,
+
+    CertificatesModule,
+
+    ReportsModule,
   ],
   controllers: [],
   providers: [],

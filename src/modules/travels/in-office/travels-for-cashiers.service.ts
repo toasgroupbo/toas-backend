@@ -1,43 +1,61 @@
+// Nest framework
 import {
+  Logger,
   Injectable,
   NotFoundException,
   BadRequestException,
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
+
+// Librerías externas
 import {
-  Between,
-  DataSource,
   In,
   IsNull,
-  MoreThanOrEqual,
+  DataSource,
   Repository,
+  EntityManager,
+  FindOptionsWhere,
 } from 'typeorm';
 
-import { handleDBExceptions } from 'src/common/helpers/handleDBExceptions';
-
-import { TravelForCashierFilterDto } from '../pagination';
-import { paginate } from 'src/common/pagination/paginate';
-
+// Tipos (interfaces + enums)
 import { TravelStatus } from '../enums';
-import { SeatStatus, SeatType } from 'src/common/enums';
+import { SeatStatus } from 'src/common/enums';
 import { PaymentType, TicketType } from 'src/modules/tickets/enums';
 import { TicketStatus } from '../../tickets/enums/ticket-status.enum';
 
+// DTOs
+import { TravelForCashierFilterDto } from '../pagination';
 import { AssignStaffDto } from '../dto/assing-staff.dto';
 
-import { StaffService } from '../staff.service';
-import { TicketExpirationService } from '../../tickets/ticket-expiration.service';
-
+// Entidades
 import { Travel } from '../entities/travel.entity';
 import { User } from '../../users/entities/user.entity';
-import { Bus } from 'src/modules/buses/entities/bus.entity';
 import { TravelSeat } from '../entities/travel-seat.entity';
 import { Office } from '../../offices/entities/office.entity';
 import { Ticket } from '../../tickets/entities/ticket.entity';
 import { Owner } from 'src/modules/owners/entities/owner.entity';
 
+// Servicios / helpers
+import { handleDBExceptions } from 'src/common/helpers/handleDBExceptions';
+import { paginate } from 'src/common/pagination/paginate';
+import { StaffService } from '../staff.service';
+import { WalletService } from 'src/modules/wallet/wallet.service';
+import { CommissionsService } from 'src/modules/commissions/commissions.service';
+import { TicketExpirationService } from '../../tickets/ticket-expiration.service';
+import {
+  amountsFor,
+  sumAmounts,
+  getSeatStats,
+  EMPTY_AMOUNTS,
+  departureFilter,
+  EMPTY_SEAT_STATS,
+  getRealtimeAmounts,
+} from '../helpers/travel-stats.helper';
+
 @Injectable()
 export class TravelsForCashierService {
+  private readonly logger = new Logger(TravelsForCashierService.name);
+
   constructor(
     @InjectRepository(Travel)
     private readonly travelRepository: Repository<Travel>,
@@ -45,12 +63,13 @@ export class TravelsForCashierService {
     @InjectRepository(Owner)
     private readonly ownerRepository: Repository<Owner>,
 
-    @InjectRepository(TravelSeat)
-    private readonly travelSeatRepository: Repository<TravelSeat>,
-
     private readonly ticketExpirationService: TicketExpirationService,
 
+    private readonly walletService: WalletService,
+
     private readonly staffService: StaffService,
+
+    private readonly commissionsService: CommissionsService,
 
     private dataSource: DataSource,
   ) {}
@@ -67,45 +86,25 @@ export class TravelsForCashierService {
     const { destination_placeId, startDate, endDate, status } = filters;
 
     //! pendientes/rechazados se muestran para que el cajero vea el estado de lo que creó (no se puede vender en ellos)
-    const where: any = {
-      travel_status: In([
-        TravelStatus.ACTIVE,
-        TravelStatus.CLOSED,
-        TravelStatus.PENDING_APPROVAL,
-        TravelStatus.REJECTED,
-      ]),
+    const where: FindOptionsWhere<Travel> = {
+      travel_status:
+        status ??
+        In([
+          TravelStatus.ACTIVE,
+          TravelStatus.CLOSED,
+          TravelStatus.PENDING_APPROVAL,
+          TravelStatus.REJECTED,
+        ]),
       enabled: true,
       route: {
-        officeOrigin: {
-          id: office.id,
-        },
+        officeOrigin: { id: office.id },
+        //! Destino
+        officeDestination: destination_placeId
+          ? { place: { id: destination_placeId } }
+          : undefined,
       },
+      departure_time: departureFilter(startDate, endDate),
     };
-
-    //! status
-    if (status) where.travel_status = status;
-
-    //! Destino
-    if (destination_placeId) {
-      where.route.officeDestination = {
-        place: {
-          id: destination_placeId,
-        },
-      };
-    }
-
-    //! Desde startDate en adelante
-    if (startDate && !endDate) {
-      const start = new Date(`${startDate}T00:00:00-04:00`);
-      where.departure_time = MoreThanOrEqual(start);
-    }
-
-    //! Entre dos fechas
-    if (startDate && endDate) {
-      const from = new Date(`${startDate}T00:00:00-04:00`);
-      const to = new Date(`${endDate}T23:59:59.999-04:00`);
-      where.departure_time = Between(from, to);
-    }
 
     const travels = await paginate(
       this.travelRepository,
@@ -123,46 +122,30 @@ export class TravelsForCashierService {
       filters,
     );
 
+    await this.expireActiveTravels(travels.data);
+
     const travelIds = travels.data.map((t) => t.id);
+    const manager = this.dataSource.manager;
 
-    // Stats globales: totalSeats, seatsApp, seatsAvailable, totalSoldSeats
-    const globalStatsMap = await this.getSeatsStatsByTravels(travelIds);
-    // Stats del cajero: seatsQr y seatsCash solo de este cajero
-    const cashierStatsMap = await this.getCashierSeatsStats(
-      travelIds,
-      cashier.id,
-    );
+    //! asientos totales/app/disponibles del viaje entero; qr y cash solo los de este cajero
+    const globalStatsMap = await getSeatStats(manager, travelIds);
+    const cashierStatsMap = await getSeatStats(manager, travelIds, cashier.id);
 
-    // Montos: siempre en tiempo real (activo o cerrado), solo del cajero
-    const cashierAmountsMap = await this.getCashierRealtimeAmounts(
+    //! montos: siempre en tiempo real (activo o cerrado), qr y cash solo del cajero
+    const cashierAmountsMap = await getRealtimeAmounts(
+      manager,
       travelIds,
       cashier.id,
     );
 
     const travelsWithSeats = travels.data.map((travel) => {
-      const global = globalStatsMap.get(travel.id) || {
-        totalSeats: 0,
-        seatsApp: 0,
-        seatsQr: 0,
-        seatsCash: 0,
-        seatsAvailable: 0,
-      };
-      const cashierStats = cashierStatsMap.get(travel.id) || {
-        seatsQr: 0,
-        seatsCash: 0,
-      };
-
-      const amounts = cashierAmountsMap.get(travel.id) ?? {
-        cash_amount: 0,
-        qr_amount: 0,
-        app_amount: 0,
-      };
+      const global = globalStatsMap.get(travel.id) ?? EMPTY_SEAT_STATS;
+      const cashierStats = cashierStatsMap.get(travel.id) ?? EMPTY_SEAT_STATS;
+      const amounts = cashierAmountsMap.get(travel.id) ?? EMPTY_AMOUNTS;
 
       return {
         ...travel,
-        cash_amount: amounts.cash_amount,
-        qr_amount: amounts.qr_amount,
-        app_amount: amounts.app_amount,
+        ...amounts,
 
         totalBusSeats: global.totalSeats,
         seatsApp: global.seatsApp,
@@ -180,36 +163,18 @@ export class TravelsForCashierService {
       select: { id: true },
     });
 
-    const allIds = allTravels.map((t) => t.id);
-    const realtimeAllAmounts = await this.getCashierRealtimeAmounts(
-      allIds,
+    const realtimeAllAmounts = await getRealtimeAmounts(
+      manager,
+      allTravels.map((t) => t.id),
       cashier.id,
-    );
-
-    const totals = allTravels.reduce(
-      (acc, t) => {
-        const amounts = realtimeAllAmounts.get(t.id) ?? {
-          cash_amount: 0,
-          qr_amount: 0,
-          app_amount: 0,
-        };
-        acc.cash += amounts.cash_amount;
-        acc.qr += amounts.qr_amount;
-        acc.app += amounts.app_amount;
-        return acc;
-      },
-      { cash: 0, qr: 0, app: 0 },
     );
 
     return {
       data: travelsWithSeats,
       meta: travels.meta,
-      amounts: {
-        cash: parseFloat(totals.cash.toFixed(2)),
-        qr: parseFloat(totals.qr.toFixed(2)),
-        app: parseFloat(totals.app.toFixed(2)),
-        total: parseFloat((totals.cash + totals.qr + totals.app).toFixed(2)),
-      },
+      amounts: sumAmounts(
+        allTravels.map((t) => realtimeAllAmounts.get(t.id) ?? EMPTY_AMOUNTS),
+      ),
     };
   }
 
@@ -233,57 +198,32 @@ export class TravelsForCashierService {
 
     if (!owner) throw new NotFoundException('Owner not found');
 
-    const where: any = {
-      travel_status: In([
-        TravelStatus.ACTIVE,
-        TravelStatus.CLOSED,
-        TravelStatus.CANCELLED,
-      ]),
+    const where: FindOptionsWhere<Travel> = {
+      travel_status:
+        status ??
+        In([TravelStatus.ACTIVE, TravelStatus.CLOSED, TravelStatus.CANCELLED]),
       enabled: true,
+      //! Pagados
+      isPaid: isPaid ?? undefined,
+      departure_time: departureFilter(startDate, endDate),
     };
 
-    //! Pagados
-    if (isPaid != undefined) {
-      where.isPaid = isPaid;
-    }
-
-    //! status
-    if (status) where.travel_status = status;
-
     if (origin_placeId || destination_placeId) {
-      where.route = {};
-
-      //! Origen
-      if (origin_placeId) {
-        where.route.officeOrigin = {
-          place: { id: origin_placeId },
-        };
-      }
-
-      //! Destino
-      if (destination_placeId) {
-        where.route.officeDestination = {
-          place: { id: destination_placeId },
-        };
-      }
-    }
-
-    //! Desde startDate en adelante
-    if (startDate && !endDate) {
-      const start = new Date(`${startDate}T00:00:00-04:00`);
-      where.departure_time = MoreThanOrEqual(start);
-    }
-
-    //! Entre dos fechas
-    if (startDate && endDate) {
-      const from = new Date(`${startDate}T00:00:00-04:00`);
-      const to = new Date(`${endDate}T23:59:59.999-04:00`);
-      where.departure_time = Between(from, to);
+      where.route = {
+        //! Origen
+        officeOrigin: origin_placeId
+          ? { place: { id: origin_placeId } }
+          : undefined,
+        //! Destino
+        officeDestination: destination_placeId
+          ? { place: { id: destination_placeId } }
+          : undefined,
+      };
     }
 
     //! viajes del dueño fijado en el viaje (aunque el bus haya cambiado de dueño).
     //! la 2da condición cubre viajes previos al backfill de travels.ownerId
-    const ownerWhere = [
+    const ownerWhere: FindOptionsWhere<Travel>[] = [
       { ...where, owner: { id: owner.id } },
       { ...where, owner: IsNull(), bus: { owner: { id: owner.id } } },
     ];
@@ -292,7 +232,6 @@ export class TravelsForCashierService {
       this.travelRepository,
       {
         where: ownerWhere,
-        transaction: true,
         order: { departure_time: 'DESC' },
         relations: {
           transaction: true,
@@ -307,43 +246,27 @@ export class TravelsForCashierService {
       filters,
     );
 
-    const travelIds = travels.data.map((t) => t.id);
-    const statsMap = await this.getSeatsStatsByTravels(travelIds);
+    await this.expireActiveTravels(travels.data);
 
-    const nonClosedPageIds = travels.data
-      .filter((t) => t.travel_status !== TravelStatus.CLOSED)
-      .map((t) => t.id);
+    const manager = this.dataSource.manager;
+    const statsMap = await getSeatStats(
+      manager,
+      travels.data.map((t) => t.id),
+    );
 
-    const realtimeAmountsMap =
-      await this.getRealtimeAmountsByTravels(nonClosedPageIds);
+    const realtimeAmountsMap = await getRealtimeAmounts(
+      manager,
+      travels.data
+        .filter((t) => t.travel_status !== TravelStatus.CLOSED)
+        .map((t) => t.id),
+    );
 
     const travelsWithSeats = travels.data.map((travel) => {
-      const stats = statsMap.get(travel.id) || {
-        totalSeats: 0,
-        seatsApp: 0,
-        seatsQr: 0,
-        seatsCash: 0,
-        seatsAvailable: 0,
-      };
-
-      const amounts =
-        travel.travel_status !== TravelStatus.CLOSED
-          ? (realtimeAmountsMap.get(travel.id) ?? {
-              cash_amount: 0,
-              qr_amount: 0,
-              app_amount: 0,
-            })
-          : {
-              cash_amount: Number(travel.cash_amount),
-              qr_amount: Number(travel.qr_amount),
-              app_amount: Number(travel.app_amount),
-            };
+      const stats = statsMap.get(travel.id) ?? EMPTY_SEAT_STATS;
 
       return {
         ...travel,
-        cash_amount: amounts.cash_amount,
-        qr_amount: amounts.qr_amount,
-        app_amount: amounts.app_amount,
+        ...amountsFor(travel, realtimeAmountsMap, TravelStatus.CLOSED),
         totalBusSeats: stats.totalSeats,
         seatsApp: stats.seatsApp,
         seatsQr: stats.seatsQr,
@@ -365,300 +288,22 @@ export class TravelsForCashierService {
       },
     });
 
-    const allNonClosedIds = allTravels
-      .filter((t) => t.travel_status !== TravelStatus.CLOSED)
-      .map((t) => t.id);
-
-    const realtimeAllAmounts =
-      await this.getRealtimeAmountsByTravels(allNonClosedIds);
-
-    const totals = allTravels.reduce(
-      (acc, t) => {
-        const amounts =
-          t.travel_status !== TravelStatus.CLOSED
-            ? (realtimeAllAmounts.get(t.id) ?? {
-                cash_amount: 0,
-                qr_amount: 0,
-                app_amount: 0,
-              })
-            : {
-                cash_amount: Number(t.cash_amount),
-                qr_amount: Number(t.qr_amount),
-                app_amount: Number(t.app_amount),
-              };
-        acc.cash += amounts.cash_amount;
-        acc.qr += amounts.qr_amount;
-        acc.app += amounts.app_amount;
-        return acc;
-      },
-      { cash: 0, qr: 0, app: 0 },
+    const realtimeAllAmounts = await getRealtimeAmounts(
+      manager,
+      allTravels
+        .filter((t) => t.travel_status !== TravelStatus.CLOSED)
+        .map((t) => t.id),
     );
 
     return {
       data: travelsWithSeats,
       meta: travels.meta,
-      amounts: {
-        cash: parseFloat(totals.cash.toFixed(2)),
-        qr: parseFloat(totals.qr.toFixed(2)),
-        app: parseFloat(totals.app.toFixed(2)),
-        total: parseFloat((totals.cash + totals.qr + totals.app).toFixed(2)),
-      },
+      amounts: sumAmounts(
+        allTravels.map((t) =>
+          amountsFor(t, realtimeAllAmounts, TravelStatus.CLOSED),
+        ),
+      ),
     };
-  }
-
-  //? ============================================================================================== */
-
-  async getSeatsStatsByTravels(travelIds: number[]) {
-    if (!travelIds.length) return new Map();
-
-    const raw = await this.travelSeatRepository
-      .createQueryBuilder('ts')
-      .leftJoin('ts.ticket', 't')
-      .select('ts.travelId', 'travelId')
-      .addSelect(
-        `SUM(CASE WHEN ts.type = :seatType THEN 1 ELSE 0 END)`,
-        'totalSeats',
-      )
-      .addSelect(
-        `
-      SUM(CASE
-        WHEN ts.type = :seatType AND t.id IS NOT NULL AND t.type = :app AND t.status = :sold THEN 1
-        ELSE 0
-      END)
-    `,
-        'seatsApp',
-      )
-      .addSelect(
-        `
-      SUM(CASE
-        WHEN ts.type = :seatType AND t.id IS NOT NULL AND t.type = :office AND t.payment_type = :qr AND t.status = :sold THEN 1
-        ELSE 0
-      END)
-    `,
-        'seatsQr',
-      )
-      .addSelect(
-        `
-      SUM(CASE
-        WHEN ts.type = :seatType AND t.id IS NOT NULL AND t.type = :office AND t.payment_type = :cash AND t.status = :sold THEN 1
-        ELSE 0
-      END)
-    `,
-        'seatsCash',
-      )
-      .addSelect(
-        `
-      SUM(CASE
-        WHEN ts.type = :seatType AND (t.id IS NULL OR t.status IN (:cancelled, :cancelledForClose, :expired)) THEN 1
-        ELSE 0
-      END)
-    `,
-        'seatsAvailable',
-      )
-      .where('ts.travelId IN (:...ids)', { ids: travelIds })
-      .groupBy('ts.travelId')
-      .setParameters({
-        seatType: SeatType.SEAT,
-        app: TicketType.IN_APP,
-        office: TicketType.IN_OFFICE,
-        qr: PaymentType.QR,
-        cash: PaymentType.CASH,
-        sold: TicketStatus.SOLD,
-        cancelled: TicketStatus.CANCELLED,
-        cancelledForClose: TicketStatus.CANCELLED_FOR_CLOSE,
-        expired: TicketStatus.EXPIRED,
-      })
-      .getRawMany();
-
-    return new Map(
-      raw.map((r) => [
-        Number(r.travelId),
-        {
-          totalSeats: Number(r.totalSeats),
-          seatsApp: Number(r.seatsApp),
-          seatsQr: Number(r.seatsQr),
-          seatsCash: Number(r.seatsCash),
-          seatsAvailable: Number(r.seatsAvailable),
-        },
-      ]),
-    );
-  }
-
-  //? ============================================================================================== */
-
-  async getRealtimeAmountsByTravels(travelIds: number[]) {
-    if (!travelIds.length)
-      return new Map<
-        number,
-        { cash_amount: number; qr_amount: number; app_amount: number }
-      >();
-
-    const raw = await this.dataSource
-      .getRepository(Ticket)
-      .createQueryBuilder('t')
-      .select('t.travelId', 'travelId')
-      .addSelect(
-        `SUM(CASE WHEN t.type = :app AND t.status = :sold
-              THEN CAST(t.qr_amount AS decimal) + CAST(t.wallet_amount AS decimal) - CAST(t.commission AS decimal)
-              ELSE 0 END)`,
-        'app_amount',
-      )
-      .addSelect(
-        `SUM(CASE WHEN t.type = :office AND t.status = :sold AND t.payment_type = :qr
-              THEN CAST(t.qr_amount AS decimal)
-              ELSE 0 END)`,
-        'qr_amount',
-      )
-      .addSelect(
-        `SUM(CASE WHEN t.type = :office AND t.status = :sold AND t.payment_type = :cash
-              THEN CAST(t.total_price AS decimal)
-              ELSE 0 END)`,
-        'cash_amount',
-      )
-      .where('t.travelId IN (:...ids)', { ids: travelIds })
-      .setParameters({
-        app: TicketType.IN_APP,
-        office: TicketType.IN_OFFICE,
-        sold: TicketStatus.SOLD,
-        qr: PaymentType.QR,
-        cash: PaymentType.CASH,
-      })
-      .groupBy('t.travelId')
-      .getRawMany();
-
-    return new Map(
-      raw.map((r) => [
-        Number(r.travelId),
-        {
-          cash_amount: Number(r.cash_amount) || 0,
-          qr_amount: Number(r.qr_amount) || 0,
-          app_amount: Number(r.app_amount) || 0,
-        },
-      ]),
-    );
-  }
-
-  //? ============================================================================================== */
-
-  async getCashierSeatsStats(travelIds: number[], cashierId: number) {
-    if (!travelIds.length) return new Map();
-
-    const raw = await this.travelSeatRepository
-      .createQueryBuilder('ts')
-      .leftJoin('ts.ticket', 't')
-      .select('ts.travelId', 'travelId')
-      .addSelect(
-        `SUM(CASE WHEN ts.type = :seatType THEN 1 ELSE 0 END)`,
-        'totalSeats',
-      )
-      .addSelect(
-        `SUM(CASE
-          WHEN ts.type = :seatType AND t.id IS NOT NULL AND t.type = :app AND t.status = :sold THEN 1
-          ELSE 0
-        END)`,
-        'seatsApp',
-      )
-      .addSelect(
-        `SUM(CASE
-          WHEN ts.type = :seatType AND t.id IS NOT NULL AND t.type = :office AND t.payment_type = :qr AND t.soldById = :cashierId AND t.status = :sold THEN 1
-          ELSE 0
-        END)`,
-        'seatsQr',
-      )
-      .addSelect(
-        `SUM(CASE
-          WHEN ts.type = :seatType AND t.id IS NOT NULL AND t.type = :office AND t.payment_type = :cash AND t.soldById = :cashierId AND t.status = :sold THEN 1
-          ELSE 0
-        END)`,
-        'seatsCash',
-      )
-      .addSelect(
-        `SUM(CASE WHEN ts.type = :seatType AND (t.id IS NULL OR t.status IN (:cancelled, :cancelledForClose, :expired)) THEN 1 ELSE 0 END)`,
-        'seatsAvailable',
-      )
-      .where('ts.travelId IN (:...ids)', { ids: travelIds })
-      .groupBy('ts.travelId')
-      .setParameters({
-        seatType: SeatType.SEAT,
-        app: TicketType.IN_APP,
-        office: TicketType.IN_OFFICE,
-        qr: PaymentType.QR,
-        cash: PaymentType.CASH,
-        sold: TicketStatus.SOLD,
-        cancelled: TicketStatus.CANCELLED,
-        cancelledForClose: TicketStatus.CANCELLED_FOR_CLOSE,
-        expired: TicketStatus.EXPIRED,
-        cashierId,
-      })
-      .getRawMany();
-
-    return new Map(
-      raw.map((r) => [
-        Number(r.travelId),
-        {
-          totalSeats: Number(r.totalSeats),
-          seatsApp: Number(r.seatsApp),
-          seatsQr: Number(r.seatsQr),
-          seatsCash: Number(r.seatsCash),
-          seatsAvailable: Number(r.seatsAvailable),
-        },
-      ]),
-    );
-  }
-
-  //? ============================================================================================== */
-
-  async getCashierRealtimeAmounts(travelIds: number[], cashierId: number) {
-    if (!travelIds.length)
-      return new Map<
-        number,
-        { cash_amount: number; qr_amount: number; app_amount: number }
-      >();
-
-    const raw = await this.dataSource
-      .getRepository(Ticket)
-      .createQueryBuilder('t')
-      .select('t.travelId', 'travelId')
-      .addSelect(
-        `SUM(CASE WHEN t.type = :office AND t.status = :sold AND t.payment_type = :qr AND t.soldById = :cashierId
-              THEN CAST(t.qr_amount AS decimal)
-              ELSE 0 END)`,
-        'qr_amount',
-      )
-      .addSelect(
-        `SUM(CASE WHEN t.type = :office AND t.status = :sold AND t.payment_type = :cash AND t.soldById = :cashierId
-              THEN CAST(t.total_price AS decimal)
-              ELSE 0 END)`,
-        'cash_amount',
-      )
-      .addSelect(
-        `SUM(CASE WHEN t.type = :app AND t.status = :sold
-              THEN CAST(t.qr_amount AS decimal) + CAST(t.wallet_amount AS decimal) - CAST(t.commission AS decimal)
-              ELSE 0 END)`,
-        'app_amount',
-      )
-      .where('t.travelId IN (:...ids)', { ids: travelIds })
-      .setParameters({
-        app: TicketType.IN_APP,
-        office: TicketType.IN_OFFICE,
-        sold: TicketStatus.SOLD,
-        qr: PaymentType.QR,
-        cash: PaymentType.CASH,
-        cashierId,
-      })
-      .groupBy('t.travelId')
-      .getRawMany();
-
-    return new Map(
-      raw.map((r) => [
-        Number(r.travelId),
-        {
-          cash_amount: Number(r.cash_amount) || 0,
-          qr_amount: Number(r.qr_amount) || 0,
-          app_amount: Number(r.app_amount) || 0,
-        },
-      ]),
-    );
   }
 
   //? ============================================================================================== */
@@ -687,36 +332,22 @@ export class TravelsForCashierService {
 
       if (!travel) throw new NotFoundException('Travel not found');
 
-      const global = (await this.getSeatsStatsByTravels([travel.id])).get(
-        travel.id,
-      ) || {
-        totalSeats: 0,
-        seatsApp: 0,
-        seatsQr: 0,
-        seatsCash: 0,
-        seatsAvailable: 0,
-      };
+      const global =
+        (await getSeatStats(manager, [travel.id])).get(travel.id) ??
+        EMPTY_SEAT_STATS;
 
-      const cashierStats = (
-        await this.getCashierSeatsStats([travel.id], cashier.id)
-      ).get(travel.id) || {
-        seatsQr: 0,
-        seatsCash: 0,
-      };
+      const cashierStats =
+        (await getSeatStats(manager, [travel.id], cashier.id)).get(travel.id) ??
+        EMPTY_SEAT_STATS;
 
-      const amounts = (
-        await this.getCashierRealtimeAmounts([travel.id], cashier.id)
-      ).get(travel.id) ?? {
-        cash_amount: 0,
-        qr_amount: 0,
-        app_amount: 0,
-      };
+      const amounts =
+        (await getRealtimeAmounts(manager, [travel.id], cashier.id)).get(
+          travel.id,
+        ) ?? EMPTY_AMOUNTS;
 
       return {
         ...travel,
-        cash_amount: amounts.cash_amount,
-        qr_amount: amounts.qr_amount,
-        app_amount: amounts.app_amount,
+        ...amounts,
         totalBusSeats: global.totalSeats,
         seatsApp: global.seatsApp,
         seatsQr: cashierStats.seatsQr,
@@ -731,8 +362,16 @@ export class TravelsForCashierService {
   //?                           Get_Seats_Available                                                  */
   //? ============================================================================================== */
 
-  async getSeatsAvailable(travelId: number) {
+  //! solo viajes de la empresa del cajero (antes mostraba el mapa de asientos de cualquier viaje)
+  async getSeatsAvailable(travelId: number, office: Office) {
     return await this.dataSource.transaction(async (manager) => {
+      const travel = await manager.findOne(Travel, {
+        where: { id: travelId, company: { id: office.company.id } },
+        select: { id: true },
+      });
+
+      if (!travel) throw new NotFoundException('Travel not found');
+
       await this.ticketExpirationService.expireTravelIfNeeded(
         travelId,
         manager,
@@ -749,7 +388,6 @@ export class TravelsForCashierService {
     });
   }
 
-  //? ============================================================================================== */
   //? ============================================================================================== */
   //?                                   AssignStaff                                                  */
   //? ============================================================================================== */
@@ -780,7 +418,7 @@ export class TravelsForCashierService {
         throw new BadRequestException('At least one driver is required');
       }
 
-      const driversSnapshot: any[] = [];
+      const driversSnapshot: NonNullable<Travel['drivers']> = [];
 
       for (const driverDto of dto.drivers) {
         const staff = await this.staffService.createOrFind(
@@ -796,20 +434,18 @@ export class TravelsForCashierService {
       }
 
       // 3. Procesar assistants (opcional)
-      const assistantsSnapshot: any[] = [];
-      if (dto.assistants && dto.assistants.length > 0) {
-        for (const assistantDto of dto.assistants) {
-          const staff = await this.staffService.createOrFind(
-            assistantDto,
-            office.company,
-            manager,
-          );
-          assistantsSnapshot.push({
-            name: staff.name,
-            ci: staff.ci,
-            phone: staff.phone,
-          });
-        }
+      const assistantsSnapshot: NonNullable<Travel['assistants']> = [];
+      for (const assistantDto of dto.assistants ?? []) {
+        const staff = await this.staffService.createOrFind(
+          assistantDto,
+          office.company,
+          manager,
+        );
+        assistantsSnapshot.push({
+          name: staff.name,
+          ci: staff.ci,
+          phone: staff.phone,
+        });
       }
 
       // 4. Guardar snapshots en el travel
@@ -837,24 +473,27 @@ export class TravelsForCashierService {
   //?                                        Closed                                                  */
   //? ============================================================================================== */
 
-  async close(travelId: number, cashier: User) {
+  async close(travelId: number, office: Office, cashier: User) {
     const queryRunner = this.dataSource.createQueryRunner();
     await queryRunner.connect();
     await queryRunner.startTransaction();
 
     try {
-      await this.ticketExpirationService.expireTravelIfNeeded(
-        travelId,
-        queryRunner.manager,
-      );
+      const manager = queryRunner.manager;
+
       // --------------------------------------------
-      // 1. BLOQUEAR viaje (SIN joins)
+      // 1. BLOQUEAR viaje (SIN joins) y sus tickets
       // --------------------------------------------
 
-      const lockedTravel = await queryRunner.manager
+      //! solo viajes de la empresa del cajero: antes se buscaba solo por id y cualquier cajero
+      //! podía cerrar el viaje de otra empresa
+      const lockedTravel = await manager
         .createQueryBuilder(Travel, 'travel')
         .setLock('pessimistic_write')
         .where('travel.id = :id', { id: travelId })
+        .andWhere('travel.companyId = :companyId', {
+          companyId: office.company.id,
+        })
         .andWhere('travel.travel_status = :status', {
           status: TravelStatus.ACTIVE,
         })
@@ -864,15 +503,23 @@ export class TravelsForCashierService {
         throw new NotFoundException('Active travel not found');
       }
 
+      await this.lockTravelTickets(travelId, manager);
+
+      await this.ticketExpirationService.expireTravelIfNeeded(
+        travelId,
+        manager,
+      );
+
       // --------------------------------------------
       // 2. Cargar relaciones (SIN LOCK)
       // --------------------------------------------
 
-      const travel = await queryRunner.manager.findOne(Travel, {
+      const travel = await manager.findOne(Travel, {
         where: { id: lockedTravel.id },
         relations: {
           tickets: {
             travelSeats: true,
+            buyer: true,
           },
           travelSeats: true,
           company: true,
@@ -891,13 +538,13 @@ export class TravelsForCashierService {
       }
 
       // --------------------------------------------
-      // 3. CALCULAR MONTOS (CORREGIDO)
+      // 3. CALCULAR MONTOS
       // --------------------------------------------
       let total = 0; // Suma de total_price de tickets SOLD
-      let total_commission = 0; // Suma de commission de tickets SOLD con QR
+      let total_commission = 0; // Suma de commission de tickets SOLD de la app
 
       let cash_amount = 0; // Suma de tickets SOLD con payment_type = CASH
-      let qr_amount = 0; // Suma de total_price de tickets SOLD con QR
+      let qr_amount = 0; // Suma de qr_amount de tickets SOLD de oficina con QR
       let app_amount = 0;
 
       let tickets_app_count = 0;
@@ -970,7 +617,7 @@ export class TravelsForCashierService {
       const now = new Date();
 
       // --------------------------------------------
-      // 6. PROCESAR TICKETS (RESERVED)
+      // 6. PROCESAR TICKETS (RESERVED / PENDING_PAYMENT)
       // --------------------------------------------
 
       for (const ticket of travel.tickets) {
@@ -982,6 +629,11 @@ export class TravelsForCashierService {
           }
           ticket.reserve_expiresAt = null;
         } else if (ticket.status === TicketStatus.PENDING_PAYMENT) {
+          //! QR generado y sin pagar: la parte de wallet ya se había debitado. Antes no se
+          //! devolvía y el cliente la perdía (si después paga el QR, el callback devuelve ese
+          //! monto como pago tardío)
+          await this.restoreWalletOnClose(ticket, manager);
+
           ticket.status = TicketStatus.CANCELLED_FOR_CLOSE;
           ticket.reserve_expiresAt = null;
         }
@@ -1002,11 +654,15 @@ export class TravelsForCashierService {
       // 8. PERSISTIR CAMBIOS
       // --------------------------------------------
 
-      await queryRunner.manager.save(travel);
-      await queryRunner.manager.save(travel.tickets);
-      await queryRunner.manager.save(travel.travelSeats);
+      await manager.save(travel);
+      await manager.save(travel.tickets);
+      await manager.save(travel.travelSeats);
 
       await queryRunner.commitTransaction();
+
+      //! la comisión se genera al cerrar (antes solo con el botón del super-admin). Después del
+      //! commit y sin cortar el cierre: si falla, queda el botón "Generar comisiones" como respaldo
+      await this.generateCommission(travel.id);
 
       return {
         message: 'Travel closed successfully',
@@ -1018,5 +674,72 @@ export class TravelsForCashierService {
     } finally {
       await queryRunner.release();
     }
+  }
+
+  //? ============================================================================================== */
+
+  private async generateCommission(travelId: number) {
+    try {
+      await this.commissionsService.generateForTravel(travelId);
+    } catch (error) {
+      this.logger.error(
+        `Commission generation failed for closed travel ${travelId}`,
+        error instanceof Error ? error.stack : String(error),
+      );
+    }
+  }
+
+  //? ============================================================================================== */
+
+  private async restoreWalletOnClose(ticket: Ticket, manager: EntityManager) {
+    const buyer =
+      ticket.type === TicketType.IN_APP &&
+      ticket.buyer &&
+      !ticket.buyer.accountDeletedAt
+        ? ticket.buyer
+        : null;
+
+    if (!buyer || Number(ticket.wallet_amount) <= 0) return;
+
+    await this.walletService.restoreCreditsFromExpiredTicket(
+      ticket,
+      buyer,
+      manager,
+      'travel_closed',
+    );
+  }
+
+  //? ============================================================================================== */
+  //?                                       Helpers                                                  */
+  //? ============================================================================================== */
+
+  //! lock de todos los tickets del viaje (sin joins) antes de leerlos: si el banco confirma un pago
+  //! justo mientras se cierra, el callback (que bloquea el ticket) espera, o el cierre lo ve SOLD.
+  //! Antes el cierre podía pisar un ticket recién pagado con CANCELLED_FOR_CLOSE
+  private async lockTravelTickets(travelId: number, manager: EntityManager) {
+    await manager
+      .createQueryBuilder(Ticket, 'ticket')
+      .setLock('pessimistic_write')
+      .select('ticket.id')
+      .where('ticket.travelId = :travelId', { travelId })
+      .getMany();
+  }
+
+  //? ============================================================================================== */
+
+  //! las reservas vencidas se liberan al leer: solo los viajes activos de la página
+  //! (antes, el listado del cajero no las liberaba y las mostraba como asientos ocupados)
+  private async expireActiveTravels(travels: Travel[]) {
+    const activeIds = travels
+      .filter((t) => t.travel_status === TravelStatus.ACTIVE)
+      .map((t) => t.id);
+
+    if (!activeIds.length) return;
+
+    await this.dataSource.transaction(async (manager) => {
+      for (const id of activeIds) {
+        await this.ticketExpirationService.expireTravelIfNeeded(id, manager);
+      }
+    });
   }
 }

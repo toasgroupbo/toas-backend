@@ -1,20 +1,30 @@
+// Nest framework
 import {
   Get,
+  Body,
   Post,
   Param,
   Query,
+  UseGuards,
   Controller,
   ParseIntPipe,
 } from '@nestjs/common';
 import { ApiBearerAuth, ApiQuery, ApiTags } from '@nestjs/swagger';
 
-import { Auth, GetCompany, Resource } from 'src/auth/decorators';
-
+// Tipos (interfaces + enums)
 import { TravelStatus } from '../travels/enums';
 import { ValidPermissions, ValidResourses } from 'src/common/enums';
 
-import { TravelPaginationDto } from '../travels/pagination';
+// DTOs
+import { DiscardTransactionDto } from './dto/discard-transaction.dto';
+import { TransactionTravelsPaginationDto } from './dto/transaction-travels-pagination.dto';
 
+// Entidades
+import { User } from '../users/entities/user.entity';
+
+// Servicios / helpers
+import { Auth, GetCompany, GetUser, Resource } from 'src/auth/decorators';
+import { TwoFactorEnabledGuard } from 'src/auth/guards';
 import { TransactionsService } from './transactions.service';
 
 //!
@@ -42,12 +52,17 @@ export class TransactionsController {
   //?                              Authorized_Batch                                                  ?/
   //? ============================================================================================== ?/
 
-  /* @Post('authorize/:transactionId')
+  //! reintento de la autorización de un lote que quedó PROCESSED (el lote ya existe en el banco).
+  //! Mientras exista, process/:travelId responde 409 para no crear un segundo lote
+  //!
+  @Auth(ValidPermissions.PAY)
+  //!
+  @Post('authorize/:transactionId')
   async authorizeTransaction(
     @Param('transactionId', ParseIntPipe) transactionId: number,
   ) {
     return await this.transactionsService.authorizeTransaction(transactionId);
-  }*/
+  }
 
   //? ============================================================================================== ?/
   //?                              Get_Batch_Detail                                                  ?/
@@ -61,6 +76,29 @@ export class TransactionsController {
     @Param('transactionId', ParseIntPipe) transactionId: number,
   ) {
     return await this.transactionsService.verifyTransaction(transactionId);
+  }
+
+  //? ============================================================================================== ?/
+  //?                                    Discard                                                     ?/
+  //? ============================================================================================== ?/
+
+  //! descarta a mano un pago que no se va a completar (resultado desconocido, lote sin autorizar o
+  //! rechazado) y libera el viaje para pagarlo de nuevo. Antes de llamarlo: revisar Cismart.
+  //! 2FA activo + contraseña de quien lo hace, como las demás acciones sensibles
+  @UseGuards(TwoFactorEnabledGuard)
+  @Auth(ValidPermissions.PAY)
+  //!
+  @Post(':transactionId/discard')
+  async discardTransaction(
+    @Param('transactionId', ParseIntPipe) transactionId: number,
+    @Body() dto: DiscardTransactionDto,
+    @GetUser() user: User,
+  ) {
+    return await this.transactionsService.discardTransaction(
+      transactionId,
+      user,
+      dto,
+    );
   }
 
   //? ============================================================================================== ?/
@@ -115,7 +153,7 @@ export class TransactionsController {
   })
   @Get('travels')
   findAllForAdmin(
-    @Query() pagination: TravelPaginationDto,
+    @Query() pagination: TransactionTravelsPaginationDto,
     @GetCompany() companyId: number,
   ) {
     return this.transactionsService.findAllTravels(pagination, companyId);

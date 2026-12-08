@@ -1,6 +1,6 @@
+// Nest framework
 import {
   Get,
-  Post,
   Body,
   Patch,
   Delete,
@@ -9,17 +9,20 @@ import {
 } from '@nestjs/common';
 import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
 
-import { envs } from 'src/config/environments/environments';
-
-import { IsVerifyGuard } from '../../tickets/guards/is-verify.guard';
-import { Auth, GetCustomer, Resource } from 'src/auth/decorators';
+// Tipos (interfaces + enums)
 import { ValidResourses } from 'src/common/enums';
 
+// DTOs
 import { UpdateCustomerDto } from '../dto';
 
+// Entidades
 import { Customer } from '../entities/customer.entity';
 
+// Servicios / helpers
+import { Auth, GetCustomer, Resource } from 'src/auth/decorators';
+import { IsVerifyGuard } from '../../tickets/guards/is-verify.guard';
 import { WalletService } from 'src/modules/wallet/wallet.service';
+import { SettingsService } from 'src/modules/settings/settings.service';
 import { CustomersService } from '../customers.service';
 import { CustomersInAppService } from './customers-in-app.service';
 
@@ -33,9 +36,9 @@ import { CustomersInAppService } from './customers-in-app.service';
 export class CustomersInAppController {
   constructor(
     private readonly customerInAppService: CustomersInAppService,
-    //private readonly billingsSerrvices: BillingsService,
     private readonly walletService: WalletService,
     private readonly customersService: CustomersService,
+    private readonly settingsService: SettingsService,
   ) {}
 
   //? ============================================================================================== */
@@ -95,14 +98,14 @@ export class CustomersInAppController {
   //?                               Delete_Penalities                                                */
   //? ============================================================================================== */
 
-  //!
-  @UseGuards(IsVerifyGuard)
+  //! solo para pruebas: el cliente se borraba su propia penalización y el bloqueo no servía.
+  //! La penalización se reinicia sola cuando paga un ticket (tickets.service resetPenalty)
+  /* @UseGuards(IsVerifyGuard)
   @Auth()
-  //!
   @Delete('penalities')
   deletePenalities(@GetCustomer() customer: Customer) {
     return this.customerInAppService.deletePenalities(customer);
-  }
+  } */
 
   //? ============================================================================================== */
   //?                             FindAll_Passengers                                                 */
@@ -151,8 +154,10 @@ export class CustomersInAppController {
   @UseGuards(IsVerifyGuard)
   @Auth()
   //!
+  //! misma respuesta de siempre; el valor ahora sale de Settings (antes BALANCE_EXPIRATION_DAYS)
   @Get('balance/config')
-  getBalanceConfig() {
-    return { expirationDays: envs.BALANCE_EXPIRATION_DAYS };
+  async getBalanceConfig() {
+    const { walletValidityDays } = await this.settingsService.getAppParams();
+    return { expirationDays: walletValidityDays };
   }
 }

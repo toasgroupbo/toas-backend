@@ -1,43 +1,70 @@
-import { Injectable } from '@nestjs/common';
+// Nest framework
+import { Injectable, Logger } from '@nestjs/common';
+
+// Librerías externas
+import * as tls from 'tls';
 import * as https from 'https';
-import { join } from 'path';
 import axios from 'axios';
-import * as fs from 'fs';
 
-import { envs } from 'src/config/environments/environments';
-
+// Tipos (interfaces + enums)
 import { QrGenerate } from '../interfaces/qr-generate.interface';
 import { QrGenerateResponse } from '../interfaces/qr-generate-response.interface';
 
+// Constantes
+import { envs } from 'src/config/environments/environments';
+import { BcpCertificate } from 'src/modules/certificates/certificates.constants';
+
+// Servicios / helpers
+import { ReloadableCertificate } from 'src/modules/certificates/helpers/reloadable-certificate';
+
+//! error del BCP con su código: '00' = ok, '98' = timeout nuestro, '99' = error de comunicación,
+//! cualquier otro = el que mandó el banco
+export class BcpQrError extends Error {
+  constructor(
+    public readonly state: string,
+    message: string,
+    public readonly details?: unknown,
+  ) {
+    super(message);
+    this.name = 'BcpQrError';
+  }
+}
+
 @Injectable()
 export class HttpService {
-  private readonly axiosInstance: ReturnType<typeof axios.create>;
+  private readonly logger = new Logger(HttpService.name);
+
+  //! cliente con el certificado TOASL.pfx (mTLS con el BCP). Se recarga solo cuando se sube uno nuevo,
+  //! y si falta o no abre la app arranca igual: solo falla la generación de QR (antes no arrancaba)
+  private readonly client = new ReloadableCertificate(
+    BcpCertificate.QR_CLIENT,
+    (pfx) => this.createClient(pfx),
+    this.logger,
+  );
 
   constructor() {
-    // Leer el certificado PFX
-    const certPath = join(
-      process.cwd(),
-      'static/certs/TOASL.pfx' /*'static/certs/bcp_cert_prueba.pfx'*/,
-    ); //! cambiar para producción
+    this.client.refresh();
+  }
 
-    const pfxBuffer = fs.readFileSync(certPath);
+  private createClient(pfxBuffer: Buffer) {
+    //! valida el .pfx y la contraseña ya (https.Agent recién lo haría en la primera conexión)
+    tls.createSecureContext({
+      pfx: pfxBuffer,
+      passphrase: envs.BCP_PASSPHRASE,
+    });
 
-    // Configurar el agente HTTPS con el certificado
     const httpsAgent = new https.Agent({
       pfx: pfxBuffer,
       passphrase: envs.BCP_PASSPHRASE,
       servername: envs.BCP_SERVER_NAME,
-      rejectUnauthorized: true, // IMPORTANTE: poner true
+      rejectUnauthorized: true,
       secureProtocol: 'TLSv1_2_method',
-
-      // Timeout del agente
-      timeout: 60000, // 60 segundos
+      timeout: 60000,
       keepAlive: false,
       maxSockets: 10,
     });
 
-    // Crear instancia de Axios
-    this.axiosInstance = axios.create({
+    return axios.create({
       baseURL: envs.BCP_URL,
       httpsAgent: httpsAgent,
       validateStatus: () => true,
@@ -46,16 +73,30 @@ export class HttpService {
       transitional: {
         clarifyTimeoutError: true,
       },
-      timeout: 60000, // 60 segundos
-    } as any);
+      timeout: 60000,
+    });
   }
 
+  //? ============================================================================================== */
+  //?                                   Generate_QR                                                  */
+  //? ============================================================================================== */
+
   async generateQr(dto: QrGenerate): Promise<QrGenerateResponse> {
+    let client: ReturnType<typeof axios.create>;
+    try {
+      client = this.client.get();
+    } catch (error) {
+      throw new BcpQrError(
+        '99',
+        'BCP certificate unavailable',
+        error instanceof Error ? error.message : String(error),
+      );
+    }
+
     const controller = new AbortController();
 
-    const timeout = setTimeout(() => {
-      controller.abort();
-    }, 45000); // 45s reales
+    //! se corta a los 45 s aunque axios espere 60: el ticket está bloqueado mientras tanto
+    const timeout = setTimeout(() => controller.abort(), 45000);
 
     try {
       const base64Auth = Buffer.from(
@@ -85,52 +126,53 @@ export class HttpService {
         collectors: dto.collectors,
       };
 
-      const response = await this.axiosInstance.post(
+      const response = await client.post<QrGenerateResponse>(
         '/Web_ApiQr/api/v4/Qr/Generated',
         requestBody,
-        {
-          headers,
-          signal: controller.signal,
-        } as any,
+        { headers, signal: controller.signal },
       );
 
-      clearTimeout(timeout);
+      const responseData = response.data;
 
-      const responseData = response.data as QrGenerateResponse;
-
-      if (responseData.state !== '00') {
-        throw {
-          state: responseData.state,
-          message: responseData.message,
-          details: responseData,
-        };
+      if (responseData?.state !== '00') {
+        throw new BcpQrError(
+          responseData?.state ?? '99',
+          responseData?.message ?? 'Respuesta inválida del BCP',
+          responseData,
+        );
       }
 
       return responseData;
-    } catch (error: any) {
+    } catch (error: unknown) {
+      //! antes este catch también atrapaba el error de arriba y lo pisaba con un '99' genérico
+      if (error instanceof BcpQrError) throw error;
+
+      if (axios.isCancel(error)) {
+        throw new BcpQrError(
+          '98',
+          'Timeout - solicitud cancelada',
+          'BCP no respondió dentro del tiempo permitido',
+        );
+      }
+
+      if (axios.isAxiosError<{ state?: string; message?: string }>(error)) {
+        const data = error.response?.data;
+        if (data) {
+          throw new BcpQrError(
+            data.state || '99',
+            data.message || 'Error general',
+            data,
+          );
+        }
+      }
+
+      throw new BcpQrError(
+        '99',
+        'Error de comunicación',
+        error instanceof Error ? error.message : String(error),
+      );
+    } finally {
       clearTimeout(timeout);
-
-      if (error.name === 'CanceledError' || error.name === 'AbortError') {
-        throw {
-          state: '98',
-          message: 'Timeout - solicitud cancelada',
-          details: 'BCP no respondió dentro del tiempo permitido',
-        };
-      }
-
-      if (error.response?.data) {
-        throw {
-          state: error.response.data.state || '99',
-          message: error.response.data.message || 'Error general',
-          details: error.response.data,
-        };
-      }
-
-      throw {
-        state: '99',
-        message: 'Error de comunicación',
-        details: error.message,
-      };
     }
   }
 }

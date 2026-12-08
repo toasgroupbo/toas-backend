@@ -1,3 +1,4 @@
+// Nest framework
 import { INestApplication } from '@nestjs/common';
 import { DocumentBuilder, SwaggerModule } from '@nestjs/swagger';
 
@@ -19,18 +20,19 @@ export function setupSwagger(app: INestApplication): void {
 
   const document = SwaggerModule.createDocument(app, config);
 
+  //! orden de las secciones (las que no están en la lista salen al final)
   document.tags = [
     { name: 'Settings' },
 
     { name: 'Auth' },
     { name: 'Roles' },
     { name: 'Users' },
-    { name: 'Bank Accounts' },
     { name: 'Companies' },
     { name: 'Owners' },
     { name: 'Places' },
     { name: 'Offices' },
     { name: 'Cashiers' },
+    { name: 'Dashboards' },
 
     { name: 'Routes' },
     { name: 'Routes: In App' },
@@ -51,8 +53,11 @@ export function setupSwagger(app: INestApplication): void {
     { name: 'Customers: In App' },
     { name: 'Customers: For Cashiers' },
 
+    { name: 'Payments' },
     { name: 'Transactions' },
+    { name: 'Commissions' },
     { name: 'Files' },
+    { name: 'Certificates' },
   ];
 
   SwaggerModule.setup('api/docs', app, document, {

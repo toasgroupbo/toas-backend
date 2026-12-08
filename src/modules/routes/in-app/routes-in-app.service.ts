@@ -1,7 +1,11 @@
-import { Injectable, NotFoundException } from '@nestjs/common';
+// Nest framework
+import { Injectable } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
+
+// Librerías externas
 import { Repository } from 'typeorm';
 
+// Entidades
 import { Route } from '../entities/route.entity';
 
 @Injectable()
@@ -18,20 +22,4 @@ export class RoutesInAppService {
   async findAll() {
     return await this.routeRepository.find({ where: { enabled: true } });
   }
-
-  //? ============================================================================================== */
-  //?                                       FindOne                                                  */
-  //? ============================================================================================== */
-
-  /* async findOne(id: number) {
-    const Route = await this.routeRepository.findOne({
-      where: { id },
-      relations: {
-        officeOrigin: true,
-        officeDestination: true,
-      },
-    });
-    if (!Route) throw new NotFoundException('Route not found');
-    return Route;
-  } */
 }

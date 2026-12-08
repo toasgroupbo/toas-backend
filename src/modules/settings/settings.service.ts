@@ -1,12 +1,23 @@
+// Nest framework
 import { Injectable } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { Repository } from 'typeorm';
 
-import { handleDBExceptions } from 'src/common/helpers/handleDBExceptions';
+// Librerías externas
+import { EntityManager, Repository } from 'typeorm';
 
+// DTOs
 import { CreateSettingDto, UpdateSettingDto } from './dto';
 
-import { Setting } from './entities/setting.entity';
+// Entidades
+import {
+  Setting,
+  DEFAULT_PURCHASE_ATTEMPTS,
+  DEFAULT_WALLET_VALIDITY_DAYS,
+  DEFAULT_PURCHASE_LOCK_MINUTES,
+} from './entities/setting.entity';
+
+// Servicios / helpers
+import { handleDBExceptions } from 'src/common/helpers/handleDBExceptions';
 
 @Injectable()
 export class SettingsService {
@@ -29,12 +40,16 @@ export class SettingsService {
   }
 
   //? ============================================================================================== */
-  //?                                       FindAll                                                  */
+  //?                                       FindOne                                                  */
   //? ============================================================================================== */
 
+  //! hay una sola fila: siempre la de menor id (antes era "la primera" sin orden)
   async findOne() {
-    const setting = await this.settingRepository.find();
-    return setting[0];
+    const [setting] = await this.settingRepository.find({
+      order: { id: 'ASC' },
+      take: 1,
+    });
+    return setting;
   }
 
   //? ============================================================================================== */
@@ -42,13 +57,51 @@ export class SettingsService {
   //? ============================================================================================== */
 
   async update(dto: UpdateSettingDto) {
-    const setting = await this.findOne();
+    //! si la tabla está vacía crea la fila (antes daba 500; el POST está comentado)
+    const setting = (await this.findOne()) ?? this.settingRepository.create({});
+
+    //! fecha por campo: el panel actualiza fila por fila y muestra cuándo cambió cada una
+    const now = new Date().toISOString();
+    const updatedFields = { ...(setting.updatedFields ?? {}) };
+    for (const [field, value] of Object.entries(dto)) {
+      if (value !== undefined) updatedFields[field] = now;
+    }
 
     try {
-      Object.assign(setting, dto);
+      Object.assign(setting, dto, { updatedFields });
       return await this.settingRepository.save(setting);
     } catch (error) {
       handleDBExceptions(error);
     }
+  }
+
+  //? ============================================================================================== */
+  //?                                  Parámetros de la app                                          */
+  //? ============================================================================================== */
+
+  //! los que aplica la API de la app (penalizaciones y billetera). Con manager, lee dentro de
+  //! la transacción de quien llama. Sin fila: los valores por defecto (los de antes)
+  async getAppParams(manager?: EntityManager) {
+    const repository =
+      manager?.getRepository(Setting) ?? this.settingRepository;
+
+    const [setting] = await repository.find({
+      select: {
+        id: true,
+        purchase_attempts: true,
+        purchase_lock_minutes: true,
+        wallet_validity_days: true,
+      },
+      order: { id: 'ASC' },
+      take: 1,
+    });
+
+    return {
+      purchaseAttempts: setting?.purchase_attempts ?? DEFAULT_PURCHASE_ATTEMPTS,
+      purchaseLockMinutes:
+        setting?.purchase_lock_minutes ?? DEFAULT_PURCHASE_LOCK_MINUTES,
+      walletValidityDays:
+        setting?.wallet_validity_days ?? DEFAULT_WALLET_VALIDITY_DAYS,
+    };
   }
 }

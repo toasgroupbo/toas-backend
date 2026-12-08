@@ -1,3 +1,4 @@
+// Nest framework
 import {
   Put,
   Get,
@@ -12,11 +13,14 @@ import {
 } from '@nestjs/common';
 import { ApiBearerAuth, ApiQuery, ApiTags } from '@nestjs/swagger';
 
-import { Auth, GetCompany, Resource } from '../../auth/decorators';
+// Tipos (interfaces + enums)
 import { ValidResourses, ValidPermissions } from '../../common/enums';
 
+// DTOs
 import { CreateUserCashierDto, UpdateUserOfficeDto } from './dto';
 
+// Servicios / helpers
+import { Auth, GetCompany, Resource } from '../../auth/decorators';
 import { UsersService } from './users.service';
 
 //!
@@ -56,7 +60,8 @@ export class CashiersController {
   @Get()
   findAll(
     @GetCompany() companyId: number,
-    @Query('enabled', new DefaultValuePipe(true), ParseBoolPipe) enabled: boolean,
+    @Query('enabled', new DefaultValuePipe(true), ParseBoolPipe)
+    enabled: boolean,
   ) {
     return this.usersService.findAllCashiers(companyId, enabled);
   }

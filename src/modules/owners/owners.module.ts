@@ -5,11 +5,12 @@ import { OwnersController } from './owners.controller';
 import { OwnersService } from './owners.service';
 import { Owner } from './entities/owner.entity';
 
-import { BusesModule } from '../buses/buses.module';
-import { RolesModule } from '../roles/roles.module';
+import { UsersModule } from '../users/users.module';
 
+//! UsersModule: verifyPassword al cambiar la cuenta bancaria. BusesModule y RolesModule se importaban
+//! sin usarse (el service lee el rol con el manager)
 @Module({
-  imports: [TypeOrmModule.forFeature([Owner]), BusesModule, RolesModule],
+  imports: [TypeOrmModule.forFeature([Owner]), UsersModule],
   controllers: [OwnersController],
   providers: [OwnersService],
   exports: [OwnersService, TypeOrmModule],

@@ -1,18 +1,33 @@
+// Nest framework
 import {
+  Logger,
   Injectable,
+  ConflictException,
   NotFoundException,
   BadRequestException,
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { Between, DataSource, In, IsNull, MoreThan, Not, Repository } from 'typeorm';
 
+// Librerías externas
+import {
+  In,
+  Not,
+  IsNull,
+  Between,
+  Brackets,
+  MoreThan,
+  DataSource,
+  Repository,
+  EntityManager,
+  LessThanOrEqual,
+  MoreThanOrEqual,
+  FindOptionsWhere,
+} from 'typeorm';
+
+// Tipos (interfaces + enums)
 import { StaticRoles } from 'src/auth/enums';
 import { TravelStatus } from '../travels/enums';
 import { BankCode } from '../bank-accounts/enums/bank-code.enum';
-
-import { TravelPaginationDto } from '../travels/pagination';
-import { paginate } from 'src/common/pagination/paginate';
-
 import { ResponseBCP } from './interfaces/response-bcp.interface';
 import { BeneficiarySnapshot } from './interfaces/beneficiary-snapshot.interface';
 import { DecryptGetBatchDetail } from './interfaces/decrypt-get-batch-detail.interface';
@@ -22,31 +37,46 @@ import { GetBatchDetailEncrypt } from './interfaces/toEncrypt/getbatchdetail-to-
 import { AuthorizedBachToEncrypt } from './interfaces/toEncrypt/authorizedbach-to-encrypt.interface';
 import { ProcessMultipleToEncrypt } from './interfaces/toEncrypt/processmultiple-to-encrypt.interface';
 
+// Constantes
 import { envs } from 'src/config/environments/environments';
 
-import { CryptoService } from './crypto.service';
-import { HttpService } from './http/http.service';
-import { TicketExpirationService } from '../tickets/ticket-expiration.service';
+// DTOs
+import { DiscardTransactionDto } from './dto/discard-transaction.dto';
+import { TransactionTravelsPaginationDto } from './dto/transaction-travels-pagination.dto';
 
+// Entidades
+import { User } from '../users/entities/user.entity';
 import { Owner } from '../owners/entities/owner.entity';
 import { Travel } from '../travels/entities/travel.entity';
 import { Company } from '../companies/entities/company.entity';
 import { Transaction, TransactionStatus } from './entities/transaction.entity';
 
-enum BcpResponseCode {
-  SUCCESS = '00',
-  OUT_OF_TIME = '01',
-  COMPANY_ERROR = '02',
-  PROCESS_ERROR = '03',
-  SIGNATURE_ERROR = '04',
-  DECRYPT_ERROR = '05',
-  ACCOUNT_ERROR = '06',
-  INVALID_IP = '08',
-  AUTH_ERROR = '12',
-  USER_NOT_FOUND = '14',
-  CONNECTION_ERROR = '16',
-  VALIDATION_ERROR = '99',
-}
+// Servicios / helpers
+import { PaymentInProgressException } from 'src/auth/exceptions/payment-in-progress.exception';
+import { PaymentAuthorizationFailedException } from 'src/auth/exceptions/payment-authorization-failed.exception';
+import { PaymentResultUnknownException } from 'src/auth/exceptions/payment-result-unknown.exception';
+import { CryptoService } from './crypto.service';
+import { H2hError, HttpService } from './http/http.service';
+import { paginate } from 'src/common/pagination/paginate';
+import { boliviaDayRange } from 'src/common/helpers/bolivia-date';
+import { UsersService } from '../users/users.service';
+
+//! diccionario de códigos del manual del BCP. Objetos `as const` (no enums) porque se comparan
+//! con strings que vienen del banco
+const BcpResponseCode = {
+  SUCCESS: '00',
+  OUT_OF_TIME: '01',
+  COMPANY_ERROR: '02',
+  PROCESS_ERROR: '03',
+  SIGNATURE_ERROR: '04',
+  DECRYPT_ERROR: '05',
+  ACCOUNT_ERROR: '06',
+  INVALID_IP: '08',
+  AUTH_ERROR: '12',
+  USER_NOT_FOUND: '14',
+  CONNECTION_ERROR: '16',
+  VALIDATION_ERROR: '99',
+} as const;
 
 enum PaymentType {
   PROV = 'PROV',
@@ -59,9 +89,39 @@ enum Currency {
   USD = 'USD',
 }
 
-export enum BcpOperationStatus {
-  PROCESADO_AUTOMATICO = 'Procesado Automático',
-  EN_PROCESO = 'En Proceso',
+//! StatusOperation de GetBatchDetail. El manual del BCP (v2.0.4) no trae la lista completa:
+//! "Solicitado" sale en su ejemplo, en un lote que ya estaba autorizado
+export const BcpOperationStatus = {
+  PROCESADO_AUTOMATICO: 'Procesado Automático',
+  EN_PROCESO: 'En Proceso',
+  SOLICITADO: 'Solicitado',
+} as const;
+
+//! un pago PENDING más nuevo que esto se toma como "en curso" (el request todavía puede estar
+//! esperando al banco); uno más viejo, como abandonado (se cayó antes de llegar al banco)
+const PENDING_IN_FLIGHT_MINUTES = 15;
+
+//! se pueden descartar a mano (FAILED). COMPLETED no: el banco ya confirmó el pago
+const DISCARDABLE_STATUSES = [
+  TransactionStatus.PENDING,
+  TransactionStatus.PROCESSED,
+  TransactionStatus.AUTHORIZED,
+  TransactionStatus.IN_PROGRESS,
+];
+
+type BankStep = 'processMultiple' | 'authorizeBatch';
+
+//! forma de las columnas jsonb travelsSnapshot y bankErrors (en la entidad están como any[])
+interface TravelSnapshotLine {
+  line: number;
+  travelId: number;
+  amount: number;
+}
+
+interface BankErrorEntry {
+  step: BankStep;
+  date: Date;
+  message: string;
 }
 
 interface PreparedTransaction {
@@ -73,6 +133,8 @@ interface PreparedTransaction {
 
 @Injectable()
 export class TransactionsService {
+  private readonly logger = new Logger(TransactionsService.name);
+
   constructor(
     @InjectRepository(Transaction)
     private readonly transactionRepository: Repository<Transaction>,
@@ -83,11 +145,11 @@ export class TransactionsService {
     @InjectRepository(Company)
     private readonly companyRepository: Repository<Company>,
 
-    private readonly ticketExpirationService: TicketExpirationService,
-
     private readonly cryptoService: CryptoService,
 
     private readonly httpService: HttpService,
+
+    private readonly usersService: UsersService,
 
     private readonly dataSource: DataSource,
   ) {}
@@ -96,50 +158,194 @@ export class TransactionsService {
   //?                                       Process                                                  ?/
   //? ============================================================================================== ?/
 
+  //! ProcessMultiple en 3 pasos, porque cada falla significa algo distinto:
+  //!  1. cifrar: si falla, el pedido no salió → FAILED (se puede reintentar);
+  //!  2. enviar: si el banco contestó con error o no hubo conexión → FAILED. Si hubo timeout o la
+  //!     conexión se cortó a mitad → resultado desconocido (el lote pudo crearse);
+  //!  3. descifrar: el banco contestó algo que no se pudo leer → resultado desconocido.
+  //! Con resultado desconocido la transacción queda PENDING y bloquea otro pago del viaje hasta que
+  //! alguien revise Cismart y la descarte (POST :transactionId/discard). Antes quedaba FAILED y se
+  //! podía pagar de nuevo: si el primer lote existía, el owner podía cobrar dos veces
   async processTransaction(travelId: number) {
-    const preparedTransaction = await this.prepareTransaction(travelId);
-    const { transaction, payload } = preparedTransaction;
+    const { transaction, payload } = await this.prepareTransaction(travelId);
 
+    let encrypted: ReturnType<CryptoService['encryptProcessMultiple']>;
     try {
-      const response = await this.proccesMultiple(payload);
+      encrypted = this.cryptoService.encryptProcessMultiple(payload);
+    } catch (error) {
+      return this.failProcessMultiple(transaction, travelId, error);
+    }
 
-      // VALIDAR RESPUESTA DEL BANCO
-      if (response.Code !== BcpResponseCode.SUCCESS) {
-        transaction.status = TransactionStatus.FAILED;
-        transaction.errorMessage = response.Message;
-        transaction.processResponse = response;
+    let rawResponse: ResponseBCP;
+    try {
+      rawResponse = await this.httpService.processMultiple(encrypted);
+    } catch (error) {
+      if (error instanceof H2hError && !error.outcomeUnknown) {
+        return this.failProcessMultiple(transaction, travelId, error);
+      }
+      return this.markProcessResultUnknown(transaction, travelId, error);
+    }
 
-        return await this.transactionRepository.save(transaction);
+    let response: DecryptProcessMultiple;
+    try {
+      response = this.decryptResponse<DecryptProcessMultiple>(rawResponse);
+    } catch (error) {
+      return this.markProcessResultUnknown(transaction, travelId, error);
+    }
+
+    // VALIDAR RESPUESTA DEL BANCO
+    if (response.Code !== BcpResponseCode.SUCCESS) {
+      transaction.status = TransactionStatus.FAILED;
+      transaction.errorMessage = response.Message;
+      transaction.processResponse = response;
+
+      return await this.transactionRepository.save(transaction);
+    }
+
+    // solo si es exitoso
+    transaction.status = TransactionStatus.PROCESSED;
+    transaction.transactionId = String(response.TransactionId);
+    transaction.processResponse = response;
+    transaction.processedAt = new Date();
+
+    await this.transactionRepository.save(transaction);
+
+    //! si la autorización falla, la transacción queda PROCESSED y el error sale como 400.
+    //! El lote ya existe en el banco: se reintenta con POST authorize/:transactionId
+    return await this.authorizeTransaction(transaction.id);
+  }
+
+  //* ============================================================================================== */
+
+  //! el pedido no llegó al banco o el banco lo rechazó: FAILED, se puede volver a pagar
+  private async failProcessMultiple(
+    transaction: Transaction,
+    travelId: number,
+    error: unknown,
+  ): Promise<never> {
+    const message = this.describeError(error);
+
+    transaction.status = TransactionStatus.FAILED;
+    transaction.errorMessage = message;
+    transaction.bankErrors = this.appendBankError(
+      transaction,
+      'processMultiple',
+      message,
+    );
+    await this.transactionRepository.save(transaction);
+
+    this.logger.error(
+      `ProcessMultiple failed for travel ${travelId} (transaction ${transaction.id}): ${message}`,
+    );
+    throw new BadRequestException(`Bank communication error: ${message}`);
+  }
+
+  //* ============================================================================================== */
+
+  //! no se sabe si el banco creó el lote: queda PENDING con el error (assertNoPaymentInFlight lo
+  //! toma como pago en curso sin importar la antigüedad) hasta que se descarte
+  private async markProcessResultUnknown(
+    transaction: Transaction,
+    travelId: number,
+    error: unknown,
+  ): Promise<never> {
+    const message = this.describeError(error);
+
+    transaction.errorMessage = `Unknown bank result: ${message}`;
+    transaction.bankErrors = this.appendBankError(
+      transaction,
+      'processMultiple',
+      transaction.errorMessage,
+    );
+    await this.transactionRepository.save(transaction);
+
+    this.logger.error(
+      `ProcessMultiple result unknown for travel ${travelId} (transaction ${transaction.id}): ${message}. Check Cismart before discarding`,
+    );
+    throw new PaymentResultUnknownException(transaction.id, message);
+  }
+
+  //? ============================================================================================== ?/
+  //?                                       Discard                                                  ?/
+  //? ============================================================================================== ?/
+
+  //! descarta a mano un pago que no se va a completar y libera el viaje para pagarlo de nuevo
+  //! (antes solo con docs/backend/descartar-transaccion-h2h.sql). Quien lo hace tiene el 2FA activo
+  //! y confirma con su contraseña. ANTES hay que revisar en Cismart que el lote no esté aprobado
+  //! ni pagado (si existe, rechazarlo allá): si el banco igual lo paga, el owner cobra dos veces
+  async discardTransaction(
+    transactionId: number,
+    actor: User,
+    dto: DiscardTransactionDto,
+  ) {
+    await this.usersService.verifyPassword(actor.id, dto.currentPassword);
+
+    return await this.dataSource.transaction(async (manager) => {
+      const transaction = await manager
+        .createQueryBuilder(Transaction, 'tx')
+        .setLock('pessimistic_write')
+        .where('tx.id = :transactionId', { transactionId })
+        .andWhere('tx.status IN (:...statuses)', {
+          statuses: DISCARDABLE_STATUSES,
+        })
+        .getOne();
+
+      if (!transaction) {
+        throw new NotFoundException(
+          'Transaction not found or it cannot be discarded',
+        );
       }
 
-      // solo si es exitoso
-      transaction.status = TransactionStatus.PROCESSED;
-      transaction.transactionId = String(response.TransactionId);
-      transaction.processResponse = response;
-      transaction.processedAt = new Date();
+      //! PENDING reciente sin error: el pedido al banco puede estar todavía esperando respuesta
+      if (
+        transaction.status === TransactionStatus.PENDING &&
+        !transaction.bankErrors?.length &&
+        transaction.createdAt > this.inFlightSince()
+      ) {
+        throw new ConflictException(
+          'The payment request may still be in progress, try again in a few minutes',
+        );
+      }
 
-      //return await this.transactionRepository.save(transaction);
-      const transactionEntity =
-        await this.transactionRepository.save(transaction);
+      const discardedAt = new Date();
 
-      return this.authorizeTransaction(transactionEntity.id);
-    } catch (error) {
-      transaction.status = TransactionStatus.FAILED;
-      transaction.errorMessage = error.message;
+      await manager.update(Transaction, transaction.id, {
+        status: TransactionStatus.FAILED,
+        errorMessage: `Discarded manually: ${dto.reason}`,
+        discardedAt,
+        discardReason: dto.reason,
+        discardedBy: { id: actor.id },
+      });
 
-      await this.transactionRepository.save(transaction);
-    }
+      //! solo hace algo si el viaje figuraba pagado con esta transacción (AUTHORIZED / IN_PROGRESS)
+      const { affected } = await manager
+        .createQueryBuilder()
+        .update(Travel)
+        .set({ isPaid: false, paidAt: null, transaction: () => 'NULL' })
+        .where('"transactionId" = :transactionId', { transactionId })
+        .execute();
+
+      this.logger.warn(
+        `Transaction ${transaction.id} (bank batch ${transaction.transactionId ?? '-'}) discarded by user ${actor.id} from ${transaction.status}: ${dto.reason}`,
+      );
+
+      return {
+        message: 'Transaction discarded successfully',
+        transactionId: transaction.id,
+        previousStatus: transaction.status,
+        travelReleased: (affected ?? 0) > 0,
+        discardedAt,
+      };
+    });
   }
 
   //? ============================================================================================== ?/
   //?                                    Authorized                                                  ?/
   //? ============================================================================================== ?/
 
+  //! solo escribe columnas puntuales (update, no save): si dos reintentos corren a la vez, el que
+  //! falla no puede volver a PROCESSED una transacción que el otro ya dejó AUTHORIZED
   async authorizeTransaction(transactionId: number) {
-    // =====================================================
-    // Buscar transaction
-    // =====================================================
-
     const transaction = await this.transactionRepository.findOne({
       where: {
         id: transactionId,
@@ -152,95 +358,75 @@ export class TransactionsService {
       throw new NotFoundException('Transaction Not Found');
     }
 
-    // =====================================================
-    // ID del banco
-    // =====================================================
-
     const transactionsId = [Number(transaction.transactionId)];
 
-    // =====================================================
-    // Guardar request
-    // =====================================================
+    await this.transactionRepository.update(transaction.id, {
+      authorizeRequest: { transactionsId },
+    });
 
-    transaction.authorizeRequest = {
-      transactionsId,
-    };
-
-    await this.transactionRepository.save(transaction);
+    let response: DecryptAuthorizedBatch;
 
     try {
-      // ===================================================
-      // Autorizar en banco
-      // ===================================================
-
-      const response = await this.authorizedBatch(transactionsId);
-      transaction.authorizeResponse = response;
-
-      // ===================================================
-      // Validar respuesta
-      // ===================================================
-
-      if (response.Code !== BcpResponseCode.SUCCESS) {
-        transaction.errorMessage = response.Message;
-
-        transaction.bankErrors = [
-          ...(transaction.bankErrors || []),
-          {
-            step: 'authorizeBatch',
-            date: new Date(),
-            message: response.Message,
-          },
-        ];
-
-        await this.transactionRepository.save(transaction);
-
-        throw new BadRequestException(response.Message);
-      }
-
-      // =====================================================
-      // SUCCESS
-      // =====================================================
-
-      transaction.status = TransactionStatus.AUTHORIZED;
-      transaction.authorizedAt = new Date();
-
-      await this.transactionRepository.save(transaction);
-
-      // =====================================================
-      // Travel
-      // =====================================================
-
-      const snapshot = transaction.travelsSnapshot?.[0];
-
-      if (snapshot) {
-        await this.travelRepository.update(snapshot.travelId, {
-          isPaid: true,
-          paidAt: new Date(),
-          transaction,
-        });
-      }
-
-      return transaction;
+      response = await this.authorizedBatch(transactionsId);
     } catch (error) {
-      // ===================================================
-      // Error general
-      // ===================================================
-
-      transaction.errorMessage = `Authorize error: ${error.message}`;
-
-      transaction.bankErrors = [
-        ...(transaction.bankErrors || []),
-        {
-          step: 'authorizeBatch',
-          date: new Date(),
-          message: error.message,
-        },
-      ];
-
-      await this.transactionRepository.save(transaction);
-
-      throw error;
+      const message = this.describeError(error);
+      await this.recordBankError(
+        transaction,
+        'authorizeBatch',
+        `Authorize error: ${message}`,
+      );
+      throw new PaymentAuthorizationFailedException(
+        transaction.id,
+        `Authorize error: ${message}`,
+      );
     }
+
+    if (response.Code !== BcpResponseCode.SUCCESS) {
+      await this.recordBankError(
+        transaction,
+        'authorizeBatch',
+        response.Message,
+        response,
+      );
+      throw new PaymentAuthorizationFailedException(
+        transaction.id,
+        response.Message,
+      );
+    }
+
+    // =====================================================
+    // SUCCESS
+    // =====================================================
+
+    const authorizedAt = new Date();
+
+    await this.transactionRepository.update(
+      { id: transaction.id, status: TransactionStatus.PROCESSED },
+      {
+        status: TransactionStatus.AUTHORIZED,
+        authorizedAt,
+        //! columna jsonb tipada como any en la entidad (no se cambia: la usa TransactionsBatchService):
+        //! TypeORM no acepta una interfaz en update() sin el cast
+        // eslint-disable-next-line @typescript-eslint/no-unsafe-assignment
+        authorizeResponse: response as Transaction['authorizeResponse'],
+      },
+    );
+
+    transaction.status = TransactionStatus.AUTHORIZED;
+    transaction.authorizedAt = authorizedAt;
+    transaction.authorizeResponse = response;
+
+    const snapshot = this.firstSnapshotLine(transaction);
+
+    if (snapshot) {
+      await this.travelRepository.update(snapshot.travelId, {
+        isPaid: true,
+        paidAt: authorizedAt,
+        transaction,
+      });
+    }
+
+    return transaction;
   }
 
   //? ============================================================================================== ?/
@@ -284,17 +470,9 @@ export class TransactionsService {
 
     const response = await this.getBatchDetail(transactionsId);
 
-    // =====================================================
-    // Validar respuesta general
-    // =====================================================
-
     if (response.Code !== BcpResponseCode.SUCCESS) {
       throw new BadRequestException(response.Message);
     }
-
-    // =====================================================
-    // Resultado único
-    // =====================================================
 
     const result = response.Result?.[0];
 
@@ -302,19 +480,11 @@ export class TransactionsService {
       throw new BadRequestException('Bank result not found');
     }
 
-    // =====================================================
-    // Snapshot
-    // =====================================================
-
-    const snapshot = transaction.travelsSnapshot?.[0];
+    const snapshot = this.firstSnapshotLine(transaction);
 
     if (!snapshot) {
       throw new BadRequestException('Snapshot not found');
     }
-
-    // =====================================================
-    // Payment único
-    // =====================================================
 
     const payment =
       result.Spreadsheet?.FormProvidersPayments?.[0] ||
@@ -323,10 +493,6 @@ export class TransactionsService {
     if (!payment) {
       throw new BadRequestException('Payment not found');
     }
-
-    // =====================================================
-    // Buscar travel
-    // =====================================================
 
     const travel = await this.travelRepository.findOne({
       where: {
@@ -343,51 +509,45 @@ export class TransactionsService {
     // =====================================================
 
     const statusOperation = String(result.StatusOperation || '').trim();
+    //! rechazo por línea de pago (p. ej. ACH "RA01 -> Cuenta no existe pago."): null si no hay
+    const lineStatus = String(payment.OperationStatusDescription ?? '').trim();
 
-    // =====================================================
-    // SUCCESS
-    // =====================================================
-
-    if (statusOperation === BcpOperationStatus.PROCESADO_AUTOMATICO) {
-      await this.travelRepository.update(travel.id, {
+    //! paidAt es la fecha del pago (la autorización): una verificación no la pisa
+    const markTravelPaid = () =>
+      this.travelRepository.update(travel.id, {
         isPaid: true,
-        paidAt: new Date(),
+        paidAt: travel.paidAt ?? new Date(),
         transaction,
       });
+
+    if (statusOperation === BcpOperationStatus.PROCESADO_AUTOMATICO) {
+      await markTravelPaid();
 
       transaction.status = TransactionStatus.COMPLETED;
       transaction.completedAt = new Date();
-    }
-
-    // =====================================================
-    // EN PROCESO
-    // =====================================================
-    else if (statusOperation === BcpOperationStatus.EN_PROCESO) {
-      await this.travelRepository.update(travel.id, {
-        isPaid: true,
-        paidAt: new Date(),
-        transaction,
-      });
+    } else if (
+      statusOperation === BcpOperationStatus.EN_PROCESO ||
+      statusOperation === BcpOperationStatus.SOLICITADO
+    ) {
+      await markTravelPaid();
 
       transaction.status = TransactionStatus.IN_PROGRESS;
+    } else {
+      //! estado desconocido: NO se marca FAILED ni se desmarca el viaje. Antes todo lo que no era
+      //! "Procesado Automático"/"En Proceso" (incluido "Solicitado") dejaba isPaid = false y
+      //! habilitaba un segundo pago. Un rechazo real se descarta a mano
+      //! (docs/backend/descartar-transaccion-h2h.sql) después de revisarlo en Cismart
+      this.logger.warn(
+        `Unknown BCP StatusOperation "${statusOperation}" for transaction ${transaction.id} (bank batch ${transaction.transactionId}); status left as ${transaction.status}`,
+      );
     }
 
-    // =====================================================
-    // FAILED
-    // =====================================================
-    else {
-      await this.travelRepository.update(travel.id, {
-        isPaid: false,
-        paidAt: null,
-        //transaction: null,
-      });
-
-      transaction.status = TransactionStatus.FAILED;
+    if (lineStatus && transaction.status !== TransactionStatus.COMPLETED) {
+      transaction.errorMessage = `Bank payment status: ${lineStatus}`;
+      this.logger.warn(
+        `Transaction ${transaction.id} (bank batch ${transaction.transactionId}) payment line status: ${lineStatus}`,
+      );
     }
-
-    // =====================================================
-    // Guardar response
-    // =====================================================
 
     transaction.batchDetailResponse = result;
     await this.transactionRepository.save(transaction);
@@ -402,16 +562,34 @@ export class TransactionsService {
   ): Promise<PreparedTransaction> {
     return await this.dataSource.transaction(async (manager) => {
       // =====================================================
+      // Bloquear travel y evitar doble pago
+      // =====================================================
+
+      //! lock del viaje: dos pedidos a la vez (doble clic) se encolan acá y el segundo ve la
+      //! transacción del primero. isPaid recién cambia al autorizar, así que no alcanzaba
+      const lockedTravel = await manager
+        .createQueryBuilder(Travel, 'travel')
+        .setLock('pessimistic_write')
+        .where('travel.id = :travelId', { travelId })
+        .andWhere('travel.travel_status = :status', {
+          status: TravelStatus.CLOSED,
+        })
+        .andWhere('travel.enabled = true')
+        .andWhere('travel.isPaid = false')
+        .getOne();
+
+      if (!lockedTravel) {
+        throw new NotFoundException('Travel Not Found');
+      }
+
+      await this.assertNoPaymentInFlight(travelId, manager);
+
+      // =====================================================
       // Buscar travel
       // =====================================================
 
       const travel = await manager.findOne(Travel, {
-        where: {
-          id: travelId,
-          travel_status: TravelStatus.CLOSED,
-          enabled: true,
-          isPaid: false,
-        },
+        where: { id: travelId },
         relations: {
           company: true,
           owner: {
@@ -472,8 +650,6 @@ export class TransactionsService {
         totalAmount: amount.toString(),
         status: TransactionStatus.PENDING,
 
-        //travels:[travel],
-
         travelsSnapshot: [
           {
             line: 1,
@@ -493,26 +669,61 @@ export class TransactionsService {
 
       const payload = this.buildProcessPayload(owner, travel);
 
-      // =====================================================
-      // Guardar request
-      // =====================================================
-
       transaction.processRequest = payload;
       await manager.save(transaction);
 
-      // =====================================================
-      // Resultado
-      // =====================================================
-
-      const preparedTransaction: PreparedTransaction = {
-        owner,
-        travel,
-        transaction,
-        payload,
-      };
-
-      return preparedTransaction;
+      return { owner, travel, transaction, payload };
     });
+  }
+
+  //? ============================================================================================== ?/
+  //? ============================================================================================== ?/
+
+  //! bloquea un pago nuevo si el viaje ya tiene uno:
+  //! - AUTHORIZED / IN_PROGRESS / COMPLETED: pagado o en camino;
+  //! - PROCESSED, sin importar la antigüedad: el lote existe en el banco sin autorizar. Crear otro
+  //!   dejaba dos lotes vivos (el viejo se puede aprobar en Cismart = owner cobra dos veces).
+  //!   Se reintenta con POST authorize/:transactionId o se descarta a mano
+  //!   (docs/backend/descartar-transaccion-h2h.sql);
+  //! - PENDING de los últimos PENDING_IN_FLIGHT_MINUTES: un request todavía esperando al banco.
+  //! - PENDING con error (resultado desconocido, ver markProcessResultUnknown), sin importar la
+  //!   antigüedad: se descarta con POST :transactionId/discard después de revisar Cismart.
+  private async assertNoPaymentInFlight(
+    travelId: number,
+    manager: EntityManager,
+  ): Promise<void> {
+    const inFlightSince = this.inFlightSince();
+
+    const existing = await manager
+      .createQueryBuilder(Transaction, 'tx')
+      .where('tx.travelsSnapshot @> CAST(:snapshot AS jsonb)', {
+        snapshot: JSON.stringify([{ travelId }]),
+      })
+      .andWhere(
+        new Brackets((qb) => {
+          qb.where('tx.status IN (:...blocking)', {
+            blocking: [
+              TransactionStatus.PROCESSED,
+              TransactionStatus.AUTHORIZED,
+              TransactionStatus.IN_PROGRESS,
+              TransactionStatus.COMPLETED,
+            ],
+          }).orWhere(
+            'tx.status = :pending AND (tx.createdAt > :inFlightSince OR tx.bankErrors IS NOT NULL)',
+            { pending: TransactionStatus.PENDING, inFlightSince },
+          );
+        }),
+      )
+      .orderBy('tx.id', 'DESC')
+      .getOne();
+
+    if (existing) {
+      throw new PaymentInProgressException(
+        travelId,
+        existing.id,
+        existing.status,
+      );
+    }
   }
 
   //? ============================================================================================== ?/
@@ -606,23 +817,10 @@ export class TransactionsService {
     };
   }
 
-  //? ============================================================================================== ?/
-  //?                              Process_Multiple                                                  ?/
-  //? ============================================================================================== ?/
+  //* ============================================================================================== */
 
-  private async proccesMultiple(
-    payloadProcessMultipleToEncrypt: ProcessMultipleToEncrypt,
-  ): Promise<DecryptProcessMultiple> {
-    const encrypted = this.cryptoService.encryptProcessMultiple(
-      payloadProcessMultipleToEncrypt,
-    );
-
-    const response: ResponseBCP = await this.httpService.processMultiple({
-      data: encrypted.data,
-      signature: encrypted.signature,
-    });
-
-    return this.decryptResponse<DecryptProcessMultiple>(response);
+  private inFlightSince(): Date {
+    return new Date(Date.now() - PENDING_IN_FLIGHT_MINUTES * 60 * 1000);
   }
 
   //? ============================================================================================== ?/
@@ -644,10 +842,7 @@ export class TransactionsService {
 
     const encrypted = this.cryptoService.encryptAuthorizedBatch(payload);
 
-    const response: ResponseBCP = await this.httpService.authorizedBatch({
-      data: encrypted.data,
-      signature: encrypted.signature,
-    });
+    const response = await this.httpService.authorizedBatch(encrypted);
 
     return this.decryptResponse<DecryptAuthorizedBatch>(response);
   }
@@ -669,10 +864,7 @@ export class TransactionsService {
 
     const encrypted = this.cryptoService.encryptGetBatchDetail(payload);
 
-    const response: ResponseBCP = await this.httpService.getBatchDetail({
-      data: encrypted.data,
-      signature: encrypted.signature,
-    });
+    const response = await this.httpService.getBatchDetail(encrypted);
 
     return this.decryptResponse<DecryptGetBatchDetail>(response);
   }
@@ -700,7 +892,9 @@ export class TransactionsService {
         throw new Error('Respuesta de error sin message para desencriptar');
       }
 
-      const decrypted = this.cryptoService.decryptData<any>(response.message);
+      const decrypted = this.cryptoService.decryptData<
+        string | { Code?: string; Message?: string; message?: string }
+      >(response.message);
 
       if (typeof decrypted === 'string') {
         return {
@@ -709,14 +903,72 @@ export class TransactionsService {
         } as T;
       }
 
+      //! el resto de la respuesta va primero: si viniera Code/Message undefined, no pisa los defaults
       return {
+        ...decrypted,
         Code: decrypted.Code || 'ERROR',
         Message: decrypted.Message || decrypted.message || 'Error desconocido',
-        ...decrypted,
       } as T;
     }
 
-    throw new Error(`Estado de respuesta inválido: ${response.isOk}`);
+    throw new Error(`Estado de respuesta inválido: ${String(response.isOk)}`);
+  }
+
+  //? ============================================================================================== ?/
+  //?                              Bank error helpers                                                ?/
+  //? ============================================================================================== ?/
+
+  private appendBankError(
+    transaction: Transaction,
+    step: BankStep,
+    message: string,
+  ): BankErrorEntry[] {
+    const previous = (transaction.bankErrors ?? []) as BankErrorEntry[];
+    return [...previous, { step, date: new Date(), message }];
+  }
+
+  //! un viaje por transacción: la primera línea del snapshot es el viaje pagado
+  private firstSnapshotLine(
+    transaction: Transaction,
+  ): TravelSnapshotLine | undefined {
+    return (
+      transaction.travelsSnapshot as TravelSnapshotLine[] | undefined
+    )?.[0];
+  }
+
+  //! solo escribe errorMessage/bankErrors (y la respuesta del banco si la hay); el status no se toca
+  private async recordBankError(
+    transaction: Transaction,
+    step: BankStep,
+    message: string,
+    authorizeResponse?: DecryptAuthorizedBatch,
+  ) {
+    transaction.errorMessage = message;
+    transaction.bankErrors = this.appendBankError(transaction, step, message);
+
+    await this.transactionRepository.update(transaction.id, {
+      errorMessage: transaction.errorMessage,
+      bankErrors: transaction.bankErrors,
+      ...(authorizeResponse
+        ? {
+            //! mismo cast que en authorizeTransaction
+            // eslint-disable-next-line @typescript-eslint/no-unsafe-assignment
+            authorizeResponse:
+              authorizeResponse as Transaction['authorizeResponse'],
+          }
+        : {}),
+    });
+
+    this.logger.error(
+      `${step} failed for transaction ${transaction.id} (bank batch ${transaction.transactionId}): ${message}`,
+    );
+  }
+
+  private describeError(error: unknown): string {
+    if (error instanceof H2hError) {
+      return `${error.message} (state ${error.state})`;
+    }
+    return error instanceof Error ? error.message : String(error);
   }
 
   //? ============================================================================================== ?/
@@ -742,7 +994,7 @@ export class TransactionsService {
         { isPaid: false, status: TravelStatus.CLOSED },
       )
       .groupBy('company.id')
-      .getRawMany();
+      .getRawMany<{ companyId: number; currentDebt: string }>();
 
     const debtMap = new Map<number, number>(
       debts.map((d) => [d.companyId, parseFloat(d.currentDebt)]),
@@ -752,14 +1004,11 @@ export class TransactionsService {
       .createQueryBuilder('company')
       .select('company.id', 'companyId')
       .addSelect('MAX(travel.paidAt)', 'lastPaidAt')
-      .leftJoin(
-        'company.travels',
-        'travel',
-        'travel.isPaid = :isPaid',
-        { isPaid: true },
-      )
+      .leftJoin('company.travels', 'travel', 'travel.isPaid = :isPaid', {
+        isPaid: true,
+      })
       .groupBy('company.id')
-      .getRawMany();
+      .getRawMany<{ companyId: number; lastPaidAt: Date | null }>();
 
     const lastPaidMap = new Map<number, Date | null>(
       lastPaidDates.map((d) => [d.companyId, d.lastPaidAt ?? null]),
@@ -776,89 +1025,95 @@ export class TransactionsService {
   //?                                      FindAll_Travels                                           ?/
   //? ============================================================================================== ?/
 
-  async findAllTravels(pagination: TravelPaginationDto, companyId: number) {
-    return await this.dataSource.transaction(async (manager) => {
-      const {
-        status,
-        isPaid,
-        endDate,
-        startDate,
-        origin_placeId,
-        destination_placeId,
-      } = pagination;
+  //! sin expirar tickets: net_to_company recién se calcula al cerrar el viaje, así que este listado
+  //! solo trae viajes cerrados y las reservas vencidas no cambian nada. Antes expiraba los tickets
+  //! de TODOS los viajes de la BD (una query por viaje) en cada llamada
+  async findAllTravels(
+    pagination: TransactionTravelsPaginationDto,
+    companyId: number,
+  ) {
+    const {
+      status,
+      isPaid,
+      endDate,
+      startDate,
+      depositEndDate,
+      depositStartDate,
+      origin_placeId,
+      destination_placeId,
+    } = pagination;
 
-      const travelsToExpire = await manager.find(Travel, {
-        select: { id: true },
-      });
+    const where: FindOptionsWhere<Travel> = {
+      company: { id: companyId },
+      net_to_company: MoreThan('0'),
+    };
 
-      for (const travel of travelsToExpire) {
-        await this.ticketExpirationService.expireTravelIfNeeded(
-          travel.id,
-          manager,
-        );
-      }
+    //! Pagados
+    if (isPaid != undefined) {
+      where.isPaid = isPaid;
+    }
 
-      const options: any = {
-        where: { company: { id: companyId }, net_to_company: MoreThan('0') },
-      };
+    //! status
+    if (status) {
+      where.travel_status = status;
+    }
 
-      //! Pagados
-      if (isPaid != undefined) {
-        options.where.isPaid = isPaid;
-      }
-
-      //! status
-      if (status) {
-        options.where.travel_status = status;
-      }
-
-      if (origin_placeId || destination_placeId) {
-        options.where.route = {};
-
+    if (origin_placeId || destination_placeId) {
+      where.route = {
         //! origen
-        if (origin_placeId) {
-          options.where.route.officeOrigin = {
-            place: { id: origin_placeId },
-          };
-        }
-
+        officeOrigin: origin_placeId
+          ? { place: { id: origin_placeId } }
+          : undefined,
         //! Destino
-        if (destination_placeId) {
-          options.where.route.officeDestination = {
-            place: { id: destination_placeId },
-          };
-        }
-      }
+        officeDestination: destination_placeId
+          ? { place: { id: destination_placeId } }
+          : undefined,
+      };
+    }
 
-      //! Por dia
-      if (startDate && !endDate) {
-        const start = new Date(`${startDate}T00:00:00-04:00`);
-        const end = new Date(`${startDate}T23:59:59.999-04:00`);
-        options.where.departure_time = Between(start, end);
-      }
+    //! Por dia
+    if (startDate && !endDate) {
+      const start = new Date(`${startDate}T00:00:00-04:00`);
+      const end = new Date(`${startDate}T23:59:59.999-04:00`);
+      where.departure_time = Between(start, end);
+    }
 
-      //! Entre dos fechas
-      if (startDate && endDate) {
-        const from = new Date(`${startDate}T00:00:00-04:00`);
-        const to = new Date(`${endDate}T23:59:59.999-04:00`);
-        options.where.departure_time = Between(from, to);
-      }
+    //! Entre dos fechas
+    if (startDate && endDate) {
+      const from = new Date(`${startDate}T00:00:00-04:00`);
+      const to = new Date(`${endDate}T23:59:59.999-04:00`);
+      where.departure_time = Between(from, to);
+    }
 
-      const travels = await paginate(
-        manager.getRepository(Travel),
-        {
-          ...options,
-          order: { id: 'DESC' },
-          relations: {
-            transaction: true,
-            owner: { bankAccount: true }, //! a quién se le paga (o se le pagó) este viaje
-            bus: { owner: { bankAccount: true } },
-          },
+    //! Fecha del depósito (arqueo contra el banco): paidAt es la fecha de autorización del pago,
+    //! la misma que muestra el listado. Un viaje sin pagar no tiene paidAt y queda fuera
+    const depositFrom = depositStartDate
+      ? boliviaDayRange(depositStartDate).start
+      : undefined;
+    const depositTo = depositEndDate
+      ? boliviaDayRange(depositEndDate).end
+      : undefined;
+
+    if (depositFrom && depositTo) {
+      where.paidAt = Between(depositFrom, depositTo);
+    } else if (depositFrom) {
+      where.paidAt = MoreThanOrEqual(depositFrom);
+    } else if (depositTo) {
+      where.paidAt = LessThanOrEqual(depositTo);
+    }
+
+    return await paginate(
+      this.travelRepository,
+      {
+        where,
+        order: { id: 'DESC' },
+        relations: {
+          transaction: true,
+          owner: { bankAccount: true }, //! a quién se le paga (o se le pagó) este viaje
+          bus: { owner: { bankAccount: true } },
         },
-        pagination,
-      );
-
-      return travels;
-    });
+      },
+      pagination,
+    );
   }
 }

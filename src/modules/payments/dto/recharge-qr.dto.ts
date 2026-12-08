@@ -1,5 +1,12 @@
+// Librerías externas
 import { ApiProperty } from '@nestjs/swagger';
-import { IsArray, IsNumber, Min, ArrayMinSize } from 'class-validator';
+import {
+  Min,
+  IsArray,
+  IsNumber,
+  ArrayUnique,
+  ArrayMinSize,
+} from 'class-validator';
 import { Type } from 'class-transformer';
 
 export class GenerateWalletForRechargeDto {
@@ -10,6 +17,7 @@ export class GenerateWalletForRechargeDto {
   })
   @IsArray()
   @ArrayMinSize(1)
+  @ArrayUnique()
   @IsNumber({}, { each: true })
   @Type(() => Number)
   customerIds: number[];
@@ -18,7 +26,7 @@ export class GenerateWalletForRechargeDto {
     description: 'Monto Por Customer',
     example: 50,
   })
-  @IsNumber()
+  @IsNumber({ maxDecimalPlaces: 2 })
   @Min(1)
   amountPerCustomer: number;
 }

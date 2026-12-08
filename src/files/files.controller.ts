@@ -1,28 +1,37 @@
+// Nest framework
 import {
-  Controller,
   Get,
-  Post,
-  Param,
-  UseInterceptors,
-  UploadedFiles,
-  BadRequestException,
   Res,
-  Delete,
+  Post,
   Body,
-  UploadedFile,
+  Param,
+  Delete,
+  Controller,
+  ParseArrayPipe,
+  UploadedFiles,
+  UseInterceptors,
+  BadRequestException,
 } from '@nestjs/common';
-import { FileInterceptor, FilesInterceptor } from '@nestjs/platform-express';
+import { FilesInterceptor } from '@nestjs/platform-express';
 import { ApiBearerAuth, ApiBody, ApiConsumes, ApiTags } from '@nestjs/swagger';
+
+// Librerías externas
 import { Response } from 'express';
 import { diskStorage } from 'multer';
 
-import { fileFilter } from './helpers/fileFilter.helper';
-import { fileNamer } from './helpers/fileNamer.helper';
-
+// Tipos (interfaces + enums)
 import { ValidPermissions, ValidResourses } from 'src/common/enums';
 
+// Entidades
+import { User } from 'src/modules/users/entities/user.entity';
+
+// Servicios / helpers
 import { FilesService } from './files.service';
-import { Auth, Resource } from 'src/auth/decorators';
+import { fileFilter } from './helpers/fileFilter.helper';
+import { fileNamer } from './helpers/fileNamer.helper';
+import { Auth, GetUser, Resource } from 'src/auth/decorators';
+
+//! los certificados del BCP se suben con POST /multimedia/certificates (CertificatesController)
 
 //!
 @Resource(ValidResourses.FILE)
@@ -43,20 +52,6 @@ export class FilesController {
   //!
   @Post()
   @ApiConsumes('multipart/form-data')
-  /* @ApiBody({
-    schema: {
-      type: 'object',
-      properties: {
-        files: {
-          type: 'array',
-          items: {
-            type: 'string',
-            format: 'binary',
-          },
-        },
-      },
-    },
-  }) */
   @ApiBody({
     required: true,
     schema: {
@@ -95,10 +90,15 @@ export class FilesController {
   //?                                      GetFiles                                                  */
   //? ============================================================================================== */
 
+  //! público (la app muestra logos y fotos de buses). Sirve solo desde static/uploads: root fijo y
+  //! nombre validado en el service
   @Get('/upload/:file')
   getFile(@Res() res: Response, @Param('file') file: string) {
-    const path = this.filesService.getFile(file);
-    res.sendFile(path);
+    const fileName = this.filesService.getFile(file);
+    res.sendFile(fileName, {
+      root: this.filesService.uploadPath,
+      dotfiles: 'deny',
+    });
   }
 
   //? ============================================================================================== */
@@ -123,47 +123,10 @@ export class FilesController {
   @ApiBearerAuth('access-token')
   //!
   @Delete()
-  deleteFiles(@Body() deleteDto: string[]) {
-    return this.filesService.deletedFiles(deleteDto);
+  deleteFiles(
+    @Body(new ParseArrayPipe({ items: String })) deleteDto: string[],
+    @GetUser() user: User,
+  ) {
+    return this.filesService.deletedFiles(deleteDto, user);
   }
-
-  //? ============================================================================================== */
-  //?                                  Upload_Certs                                                  */
-  //? ============================================================================================== */
-
-  /*  //!
-  @Auth(ValidPermissions.CREATE)
-  @ApiBearerAuth('access-token')
-  //!
-  @Post('upload-cert')
-  @ApiConsumes('multipart/form-data')
-  @ApiBody({
-    schema: {
-      type: 'object',
-      properties: {
-        file: {
-          type: 'string',
-          format: 'binary',
-        },
-      },
-    },
-  })
-  @UseInterceptors(
-    FileInterceptor('file', {
-      limits: { fileSize: 5 * 1024 * 1024 },
-      storage: diskStorage({
-        destination: './static/certs',
-        filename: (req, file, callback) => {
-          callback(null, 'ENC_TOASS_PROD.pfx'); //! cambiar para producción
-        },
-      }),
-    }),
-  )
-  uploadCert(@UploadedFile() file: Express.Multer.File) {
-    if (!file) {
-      throw new BadRequestException('Debe subir un archivo .pfx');
-    }
-
-    return { message: 'Certificado subido correctamente' };
-  } */
 }

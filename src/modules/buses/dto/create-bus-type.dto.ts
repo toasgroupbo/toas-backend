@@ -1,5 +1,10 @@
 import { ApiProperty } from '@nestjs/swagger';
-import { IsArray, IsString, ValidateNested } from 'class-validator';
+import {
+  IsArray,
+  ArrayMaxSize,
+  ArrayMinSize,
+  ValidateNested,
+} from 'class-validator';
 import { Type } from 'class-transformer';
 
 import { SeatType } from '../enums';
@@ -51,7 +56,10 @@ export class CreateBusTypeDto {
       },
     ],
   })
+  //! uno o dos pisos (DeckLayoutDto.deck es 1 o 2)
   @IsArray()
+  @ArrayMinSize(1)
+  @ArrayMaxSize(2)
   @ValidateNested({ each: true })
   @Type(() => DeckLayoutDto)
   decks: DeckLayoutDto[];

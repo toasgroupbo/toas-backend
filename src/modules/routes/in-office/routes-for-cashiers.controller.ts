@@ -1,11 +1,15 @@
+// Nest framework
 import { Get, Controller } from '@nestjs/common';
 import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
 
-import { Auth, GetCompany, GetOffice, Resource } from 'src/auth/decorators';
+// Tipos (interfaces + enums)
 import { ValidPermissions, ValidResourses } from 'src/common/enums';
 
+// Entidades
 import { Office } from '../../offices/entities/office.entity';
 
+// Servicios / helpers
+import { Auth, GetCompany, GetOffice, Resource } from 'src/auth/decorators';
 import { RoutesForCashierService } from './routes-for-cashiers.service';
 
 //!

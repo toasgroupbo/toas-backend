@@ -1,20 +1,27 @@
+// Nest framework
 import {
   Injectable,
   NotFoundException,
   ConflictException,
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
+
+// Librerías externas
 import { DataSource, In, Repository } from 'typeorm';
 
+// Tipos (interfaces + enums)
 import { StaticRoles } from 'src/auth/enums';
 
+// DTOs
 import { CreateRoleDto, UpdateRoleDto } from './dto';
 
-import { handleDBExceptions } from 'src/common/helpers/handleDBExceptions';
-
+// Entidades
 import { Rol } from './entities/rol.entity';
 import { Permission } from './entities/permission.entity';
 import { User } from '../users/entities/user.entity';
+
+// Servicios / helpers
+import { handleDBExceptions } from 'src/common/helpers/handleDBExceptions';
 
 @Injectable()
 export class RolesService {
@@ -25,7 +32,7 @@ export class RolesService {
     @InjectRepository(Permission)
     private readonly permissionsRepository: Repository<Permission>,
 
-    private dataSource: DataSource,
+    private readonly dataSource: DataSource,
   ) {}
 
   //? ============================================================================================== */
@@ -79,6 +86,7 @@ export class RolesService {
 
     return roles;
   }
+
   //? ============================================================================================== */
   //?                                        FindOne                                                 */
   //? ============================================================================================== */
@@ -115,6 +123,8 @@ export class RolesService {
   //?                                        Update                                                  */
   //? ============================================================================================== */
 
+  //! los permisos se reemplazan SOLO si viene `permissions` ([] los vacía a propósito). Antes un PATCH
+  //! con solo el nombre dejaba el rol sin permisos y sus usuarios perdían el acceso
   async update(id: number, updateRoleDto: UpdateRoleDto) {
     const { permissions, ...toUpdate } = updateRoleDto;
 
@@ -123,42 +133,27 @@ export class RolesService {
       ...toUpdate,
     });
 
-    if (!rol) throw new NotFoundException('Rol not found');
+    if (!rol) throw new NotFoundException('Role not found');
 
     //! Validar si el rol es estático
     if (rol.isStatic) {
       throw new ConflictException('The Role is immutable');
     }
 
-    //! inicia la transacción
-    const queryRunner = this.dataSource.createQueryRunner();
-    await queryRunner.connect();
-    await queryRunner.startTransaction();
-
     try {
-      if (permissions && permissions.length > 0) {
-        await queryRunner.manager.delete(Permission, {
-          rol: { id: id },
-        });
-        rol.permissions = permissions.map((role_permission) =>
-          this.permissionsRepository.create(role_permission),
-        );
-      } else {
-        rol.permissions = [];
-      }
+      await this.dataSource.transaction(async (manager) => {
+        if (permissions !== undefined) {
+          await manager.delete(Permission, { rol: { id } });
+          rol.permissions = permissions.map((permission) =>
+            manager.create(Permission, permission),
+          );
+        }
 
-      await queryRunner.manager.save(rol);
-      await queryRunner.commitTransaction();
-      await queryRunner.release();
+        await manager.save(rol);
+      });
 
-      //! Fin de la transacción
-      const fullRol = await this.findOne(rol.id);
-
-      return fullRol;
+      return await this.findOne(rol.id);
     } catch (error) {
-      //! Si ocurre un error, se hace rollback de la transacción
-      await queryRunner.rollbackTransaction();
-      await queryRunner.release();
       handleDBExceptions(error);
     }
   }
@@ -167,6 +162,8 @@ export class RolesService {
   //?                                        Delete                                                  */
   //? ============================================================================================== */
 
+  //! deshabilita a sus usuarios y lo borra (soft). Se renombra para liberar el nombre (unique): antes
+  //! no se podía volver a crear un rol con el nombre de uno borrado (409)
   async remove(id: number) {
     const rol = await this.rolRepository.findOne({
       where: { id },
@@ -175,7 +172,7 @@ export class RolesService {
       },
     });
 
-    if (!rol) throw new NotFoundException();
+    if (!rol) throw new NotFoundException('Role not found');
 
     if (rol.isStatic) {
       throw new ConflictException('The Role is immutable');
@@ -187,7 +184,10 @@ export class RolesService {
         await manager.update(User, { id: In(rolUserIds) }, { enabled: false });
       }
 
-      await manager.softRemove(rol);
+      await manager.update(Rol, rol.id, {
+        name: `${rol.name} [deleted ${rol.id}]`,
+      });
+      await manager.softDelete(Rol, rol.id);
     });
 
     return { deleted: rol, message: 'Rol deleted successfully' };

@@ -31,6 +31,10 @@ export class AuthController {
   //?                                        Login                                                   */
   //? ============================================================================================== */
 
+  //! límites por IP (trust proxy = TRUST_PROXY_HOPS): sin esto se podían probar contraseñas sin
+  //! límite. Al pasarse responde 429
+  @UseGuards(ThrottlerGuard)
+  @Throttle({ default: { limit: 10, ttl: 60_000 } })
   @Post('login')
   login(@Body() loginUserDto: LoginUserDto) {
     return this.authService.loginUser(loginUserDto);
@@ -52,8 +56,11 @@ export class AuthController {
   //?                                         2FA                                                    */
   //? ============================================================================================== */
 
-  //! autoservicio: cualquier user logueado, sin permiso especial
+  //! autoservicio: cualquier user logueado, sin permiso especial.
+  //! 5 por minuto: con una sesión robada no se puede adivinar el código para desactivarlo
 
+  @UseGuards(ThrottlerGuard)
+  @Throttle({ default: { limit: 5, ttl: 60_000 } })
   @Auth()
   @ApiBearerAuth('access-token')
   @Post('2fa/generate')
@@ -61,6 +68,8 @@ export class AuthController {
     return this.authService.generateTwoFactorSecret(user.id, dto.password);
   }
 
+  @UseGuards(ThrottlerGuard)
+  @Throttle({ default: { limit: 5, ttl: 60_000 } })
   @Auth()
   @ApiBearerAuth('access-token')
   @Post('2fa/enable')
@@ -68,6 +77,8 @@ export class AuthController {
     return this.authService.enableTwoFactor(user.id, dto.code);
   }
 
+  @UseGuards(ThrottlerGuard)
+  @Throttle({ default: { limit: 5, ttl: 60_000 } })
   @Auth()
   @ApiBearerAuth('access-token')
   @Post('2fa/disable')
@@ -79,6 +90,9 @@ export class AuthController {
   //?                                 Forgot_Password                                                */
   //? ============================================================================================== */
 
+  //! 3 por minuto: evita usar el endpoint para llenarle la bandeja de mails a alguien
+  @UseGuards(ThrottlerGuard)
+  @Throttle({ default: { limit: 3, ttl: 60_000 } })
   @Post('forgot-password')
   forgotPassword(@Body() dto: ForgotPasswordDto) {
     return this.authService.forgotPassword(dto);
@@ -88,6 +102,8 @@ export class AuthController {
   //?                                  Reset_Password                                                */
   //? ============================================================================================== */
 
+  @UseGuards(ThrottlerGuard)
+  @Throttle({ default: { limit: 5, ttl: 60_000 } })
   @Post('reset-password')
   resetPassword(@Body() dto: ResetPasswordDto) {
     return this.authService.resetPassword(dto);
@@ -137,6 +153,9 @@ export class AuthController {
   //?                               Login_Customer                                                   */
   //? ============================================================================================== */
 
+  //! PENDIENTE: endpoint de pruebas de Android, comentar cuando terminen (ver AuthService.loginCustomer)
+  @UseGuards(ThrottlerGuard)
+  @Throttle({ default: { limit: 10, ttl: 60_000 } })
   @Post('login/customer')
   loginCustomer(@Body() dto: LoginCustomerDto) {
     return this.authService.loginCustomer(dto);
@@ -146,7 +165,9 @@ export class AuthController {
   //?                          Register_Customer (solo pruebas Android)                               */
   //? ============================================================================================== */
 
-  //! endpoint temporal solo para pruebas de Android, luego se comenta
+  //! PENDIENTE: endpoint temporal solo para pruebas de Android, comentar cuando terminen.
+  //! Riesgo mientras esté activo: crea una cuenta verificada con cualquier email (sin confirmarlo);
+  //! si después el dueño real entra con Google, cae en esa cuenta
   @Post('register/customer')
   registerCustomer(@Body() dto: RegisterCustomerDto) {
     return this.authService.registerCustomerWithPassword(dto);

@@ -1,3 +1,4 @@
+// Librerías externas
 import {
   Column,
   Entity,
@@ -6,8 +7,11 @@ import {
   PrimaryGeneratedColumn,
 } from 'typeorm';
 
-import { Ticket } from 'src/modules/tickets/entities/ticket.entity';
+// Tipos (interfaces + enums)
 import { QrCallbackResponse } from '../interfaces/qr-callback-response.interface';
+
+// Entidades
+import { Ticket } from 'src/modules/tickets/entities/ticket.entity';
 import { WalletTransaction } from 'src/modules/wallet/entities/wallet-transactions.entity';
 
 export enum PaymentStatusEnum {
@@ -16,10 +20,14 @@ export enum PaymentStatusEnum {
   CANCELLED = 'CANCELLED',
 }
 
+//! también es el `name` del primer collector que se manda al BCP y vuelve en el callback
 export enum QrPaymentTypeEnum {
   TICKET = 'TICKET',
   WALLET_RECHARGE = 'WALLET_RECHARGE',
 }
+
+//! name de los collectors de recarga: uno por cliente, con { customerId, amount } en el value
+export const CUSTOMER_RECHARGE_COLLECTOR = 'CUSTOMER_RECHARGE';
 
 @Entity('payments-qr')
 export class PaymentQR {
@@ -27,7 +35,7 @@ export class PaymentQR {
   id: number;
 
   @Column('text')
-  qrId: number;
+  qrId: string;
 
   @Column('text')
   qrImage: string;

@@ -1,16 +1,36 @@
+// Nest framework
 import { Injectable, NotFoundException } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { Between, EntityManager, IsNull, Repository } from 'typeorm';
 
-import { handleDBExceptions } from 'src/common/helpers/handleDBExceptions';
+// Librerías externas
+import {
+  IsNull,
+  Between,
+  Repository,
+  EntityManager,
+  LessThanOrEqual,
+  FindManyOptions,
+  FindOptionsWhere,
+} from 'typeorm';
 
-import { paginate } from 'src/common/pagination/paginate';
+// Tipos (interfaces + enums)
+import { TicketStatus } from '../tickets/enums';
+
+// DTOs
 import { CustomerPaginationDto } from './pagination/customer-pagination.dto';
 
-import { WalletService } from '../wallet/wallet.service';
-
+// Entidades
 import { Customer } from './entities/customer.entity';
 import { Ticket } from '../tickets/entities/ticket.entity';
+
+// Servicios / helpers
+import { handleDBExceptions } from 'src/common/helpers/handleDBExceptions';
+import { paginate } from 'src/common/pagination/paginate';
+import { WalletService } from '../wallet/wallet.service';
+
+//! "tickets comprados" del listado del panel: los pagados y los cancelados (decisión del usuario).
+//! No cuenta reservas vencidas, sin pagar ni las canceladas al cerrar el viaje
+const COUNTED_TICKET_STATUSES = [TicketStatus.SOLD, TicketStatus.CANCELLED];
 
 @Injectable()
 export class CustomersService {
@@ -29,8 +49,17 @@ export class CustomersService {
   //? ============================================================================================== */
 
   async findAll(pagination: CustomerPaginationDto) {
-    const options: any = {
-      where: { accountDeletedAt: IsNull() },
+    const where: FindOptionsWhere<Customer> = { accountDeletedAt: IsNull() };
+
+    if ('is_verified' in pagination) {
+      where.is_verified = pagination.is_verified;
+    }
+
+    const createdAt = this.createdAtFilter(pagination);
+    if (createdAt) where.createdAt = createdAt;
+
+    const options: FindManyOptions<Customer> = {
+      where,
       select: {
         id: true,
         ci: true,
@@ -43,26 +72,6 @@ export class CustomersService {
       },
     };
 
-    const { startDate, endDate } = pagination;
-
-    if ('is_verified' in pagination) {
-      options.where.is_verified = pagination.is_verified;
-    }
-
-    //! Por dia
-    if (startDate && !endDate) {
-      const start = new Date(`${startDate}T00:00:00-04:00`);
-      const end = new Date(`${startDate}T23:59:59.999-04:00`);
-      options.where.createdAt = Between(start, end);
-    }
-
-    //! Entre dos fechas
-    if (startDate && endDate) {
-      const from = new Date(`${startDate}T00:00:00-04:00`);
-      const to = new Date(`${endDate}T23:59:59.999-04:00`);
-      options.where.createdAt = Between(from, to);
-    }
-
     const result = await paginate(
       this.customerRepository,
       options,
@@ -70,43 +79,63 @@ export class CustomersService {
       ['name', 'email'],
     );
 
-    const dataWithExtras = await Promise.all(
-      result.data.map(async (customer) => {
-        const [balance, ticketsCount] = await Promise.all([
-          this.walletService.getAvailableBalance({ customer }),
-
-          this.ticketRepository.count({
-            where: {
-              buyer: { id: customer.id },
-            },
-          }),
-        ]);
-
-        return {
-          ...customer,
-          ticketsBought: ticketsCount,
-          availableBalance: balance,
-        };
-      }),
-    );
-
-    const allCustomers = await this.customerRepository.find({
-      where: { accountDeletedAt: IsNull() },
-    });
-
-    //! balance total
-    const balances = await Promise.all(
-      allCustomers.map((customer) =>
-        this.walletService.getAvailableBalance({ customer }),
-      ),
-    );
-    const totalBalance = balances.reduce((sum, b) => sum + b, 0);
+    //! saldos y conteos de la página en 2 consultas agrupadas (antes eran 3 por cliente)
+    const customerIds = result.data.map((customer) => customer.id);
+    const [balances, ticketCounts, totalBalance] = await Promise.all([
+      this.walletService.getAvailableBalances(customerIds),
+      this.countTicketsByCustomer(customerIds),
+      this.walletService.getTotalAvailableBalance(),
+    ]);
 
     return {
       ...result,
       totalBalance,
-      data: dataWithExtras,
+      data: result.data.map((customer) => ({
+        ...customer,
+        ticketsBought: ticketCounts.get(customer.id) ?? 0,
+        availableBalance: balances.get(customer.id) ?? 0,
+      })),
     };
+  }
+
+  //* ============================================================================================== */
+
+  //! fechas en hora de Bolivia (-04:00): solo startDate = ese día, las dos = rango,
+  //! solo endDate = hasta ese día (antes se ignoraba)
+  private createdAtFilter({ startDate, endDate }: CustomerPaginationDto) {
+    const dayStart = (date: string) => new Date(`${date}T00:00:00-04:00`);
+    const dayEnd = (date: string) => new Date(`${date}T23:59:59.999-04:00`);
+
+    if (startDate) {
+      return Between(dayStart(startDate), dayEnd(endDate ?? startDate));
+    }
+    if (endDate) return LessThanOrEqual(dayEnd(endDate));
+    return undefined;
+  }
+
+  //* ============================================================================================== */
+
+  private async countTicketsByCustomer(
+    customerIds: number[],
+  ): Promise<Map<number, number>> {
+    const counts = new Map<number, number>();
+    if (!customerIds.length) return counts;
+
+    const rows = await this.ticketRepository
+      .createQueryBuilder('ticket')
+      .select('ticket.buyerId', 'customerId')
+      .addSelect('COUNT(*)', 'count')
+      .where('ticket.buyerId IN (:...customerIds)', { customerIds })
+      .andWhere('ticket.status IN (:...statuses)', {
+        statuses: COUNTED_TICKET_STATUSES,
+      })
+      .groupBy('ticket.buyerId')
+      .getRawMany<{ customerId: number; count: string }>();
+
+    for (const row of rows) {
+      counts.set(Number(row.customerId), Number(row.count));
+    }
+    return counts;
   }
 
   //? ============================================================================================== */
@@ -161,24 +190,6 @@ export class CustomersService {
   }
 
   //? ============================================================================================== */
-
-  async findOneByEmail(email: string): Promise<Customer> {
-    const customer = await this.customerRepository.findOne({
-      where: { email },
-      select: { id: true, email: true, name: true },
-    });
-    if (!customer) throw new NotFoundException('Customer not found');
-    return customer;
-  }
-
-  //? ============================================================================================== */
-
-  async findOneByEmailLogin(email: string) {
-    const customer = await this.customerRepository.findOneBy({ email });
-    return customer;
-  }
-
-  //? ============================================================================================== */
   //?                                        Delete                                                  */
   //? ============================================================================================== */
 
@@ -186,6 +197,8 @@ export class CustomersService {
   //!  - libera el email (unique): la persona puede volver a registrarse con Google/Apple
   //!  - no quedan datos personales (requisito de borrado de cuenta de Apple)
   //!  - sessionToken null: el token viejo deja de servir (401)
+  //!  - desvincula sus pasajeros guardados (nombres y CI de terceros). Los pasajeros no se borran:
+  //!    son compartidos y los usan los cajeros y los tickets
   //! los tickets conservan su historial con billingSnapshot y los pasajeros de ticket.seats
   async remove(id: number) {
     const exists = await this.customerRepository.existsBy({
@@ -208,6 +221,14 @@ export class CustomersService {
           sessionToken: null,
           accountDeletedAt: new Date(),
         });
+
+        //! tabla intermedia del ManyToMany (JoinTable de Customer.passengers)
+        await manager
+          .createQueryBuilder()
+          .delete()
+          .from('customer_passengers')
+          .where('"customerId" = :id', { id })
+          .execute();
       });
 
       return {

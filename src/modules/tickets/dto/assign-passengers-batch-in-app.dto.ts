@@ -1,5 +1,14 @@
+// Librerías externas
 import { ApiProperty } from '@nestjs/swagger';
-import { IsNumber, IsString, ValidateNested } from 'class-validator';
+import {
+  IsArray,
+  IsNumber,
+  IsString,
+  IsNotEmpty,
+  ArrayUnique,
+  ArrayNotEmpty,
+  ValidateNested,
+} from 'class-validator';
 import { Type } from 'class-transformer';
 
 //? ============================================================================================== */
@@ -9,10 +18,12 @@ import { Type } from 'class-transformer';
 export class PassengerDto {
   @ApiProperty({ example: 'Juan Perez' })
   @IsString()
+  @IsNotEmpty()
   name: string;
 
   @ApiProperty({ example: '1234567' })
   @IsString()
+  @IsNotEmpty()
   ci: string;
 }
 
@@ -41,6 +52,9 @@ export class AssignPassengersBatchInAppDto {
   ticketId: number;
 
   @ApiProperty({ type: [PassengerSeatBatchDto] })
+  @IsArray()
+  @ArrayNotEmpty()
+  @ArrayUnique((p: PassengerSeatBatchDto) => p.seatId)
   @ValidateNested({ each: true })
   @Type(() => PassengerSeatBatchDto)
   passengers: PassengerSeatBatchDto[];

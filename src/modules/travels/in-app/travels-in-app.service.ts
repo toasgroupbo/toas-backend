@@ -1,6 +1,6 @@
 import { Injectable } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { Between, DataSource, Repository } from 'typeorm';
+import { Between, DataSource, Repository, FindOptionsWhere } from 'typeorm';
 
 import { TravelStatus } from '../enums/travel-status.enum';
 
@@ -28,7 +28,7 @@ export class TravelsInAppService {
   async findAll(filters: TravelInAppFilterDto) {
     const { destination_placeId, origin_placeId, departure_time } = filters;
 
-    const where: any = {
+    const where: FindOptionsWhere<Travel> = {
       enabled: true,
       route: {
         officeOrigin: { place: { id: origin_placeId } },
@@ -63,7 +63,9 @@ export class TravelsInAppService {
 
     const now = new Date();
 
-    return travels.filter((travel) => now < new Date(travel.departure_time));
+    return travels
+      .filter((travel) => now < new Date(travel.departure_time))
+      .map((travel) => this.toPublicTravel(travel));
   }
 
   //? ============================================================================================== */
@@ -73,7 +75,7 @@ export class TravelsInAppService {
   async findNextWeek(filters: TravelInAppFilterDto) {
     const { destination_placeId, origin_placeId, departure_time } = filters;
 
-    const where: any = {
+    const where: FindOptionsWhere<Travel> = {
       enabled: true,
       travel_status: TravelStatus.ACTIVE,
       route: {
@@ -160,12 +162,45 @@ export class TravelsInAppService {
       });
 
       await queryRunner.commitTransaction();
-      return travel;
+      return travel ? this.toPublicTravel(travel) : travel;
     } catch (error) {
       await queryRunner.rollbackTransaction();
       throw error;
     } finally {
       await queryRunner.release();
     }
+  }
+
+  //? ============================================================================================== */
+  //?                                       Helpers                                                  */
+  //? ============================================================================================== */
+
+  //! lo ven clientes e invitados: se sacan los montos internos del viaje (recaudación por medio de
+  //! pago, comisiones, neto de la empresa), el pago al dueño, la aprobación y la comisión fija que
+  //! la empresa le paga a Tranet. Antes llegaba la fila entera
+  private toPublicTravel(travel: Travel) {
+    const {
+      total,
+      total_commission,
+      net_to_company,
+      cash_amount,
+      qr_amount,
+      app_amount,
+      tickets_app_count,
+      tickets_office_count,
+      tickets_count,
+      commission_company_rate,
+      isPaid,
+      paidAt,
+      reviewedAt,
+      rejection_reason,
+      bus,
+      ...publicTravel
+    } = travel;
+
+    if (!bus?.company) return { ...publicTravel, bus };
+
+    const { commission_company, ...company } = bus.company;
+    return { ...publicTravel, bus: { ...bus, company } };
   }
 }

@@ -1,3 +1,4 @@
+// Nest framework
 import {
   Get,
   Post,
@@ -6,15 +7,19 @@ import {
   Param,
   Delete,
   Controller,
+  ParseIntPipe,
 } from '@nestjs/common';
-import { RolesService } from './roles.service';
 import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
 
-import { CreateRoleDto, UpdateRoleDto } from './dto';
-
+// Tipos (interfaces + enums)
 import { ValidResourses, ValidPermissions } from '../../common/enums';
 
+// DTOs
+import { CreateRoleDto, UpdateRoleDto } from './dto';
+
+// Servicios / helpers
 import { Auth, Resource } from '../../auth/decorators';
+import { RolesService } from './roles.service';
 
 //!
 @Resource(ValidResourses.ROL)
@@ -66,12 +71,13 @@ export class RolesController {
   //?                                        FindOne                                                 */
   //? ============================================================================================== */
 
+  //! ParseIntPipe: antes un id que no era número daba 500 (NaN en la query)
   //!
   @Auth(ValidPermissions.READ)
   //!
   @Get(':id')
-  findOne(@Param('id') id: string) {
-    return this.rolesService.findOne(+id);
+  findOne(@Param('id', ParseIntPipe) id: number) {
+    return this.rolesService.findOne(id);
   }
 
   //? ============================================================================================== */
@@ -82,8 +88,11 @@ export class RolesController {
   @Auth(ValidPermissions.UPDATE)
   //!
   @Patch(':id')
-  update(@Param('id') id: string, @Body() updateRoleDto: UpdateRoleDto) {
-    return this.rolesService.update(+id, updateRoleDto);
+  update(
+    @Param('id', ParseIntPipe) id: number,
+    @Body() updateRoleDto: UpdateRoleDto,
+  ) {
+    return this.rolesService.update(id, updateRoleDto);
   }
 
   //? ============================================================================================== */
@@ -94,7 +103,7 @@ export class RolesController {
   @Auth(ValidPermissions.DELETE)
   //!
   @Delete(':id')
-  remove(@Param('id') id: string) {
-    return this.rolesService.remove(+id);
+  remove(@Param('id', ParseIntPipe) id: number) {
+    return this.rolesService.remove(id);
   }
 }

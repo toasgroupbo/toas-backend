@@ -4,7 +4,9 @@ import {
   Max,
   IsEnum,
   Matches,
+  IsArray,
   IsNumber,
+  ArrayMinSize,
   IsString,
   IsNotEmpty,
   ValidateNested,
@@ -41,6 +43,8 @@ export class DeckLayoutDto {
   deckType: DeckType;
 
   @ApiProperty({ type: [SeatsDto] })
+  @IsArray()
+  @ArrayMinSize(1)
   @ValidateNested({ each: true })
   @Type(() => SeatsDto)
   seats: SeatsDto[];

@@ -1,6 +1,7 @@
 import { Module } from '@nestjs/common';
 import { TypeOrmModule } from '@nestjs/typeorm';
 
+import { UsersModule } from '../users/users.module';
 import { TravelsModule } from '../travels/travels.module';
 import { CompaniesModule } from '../companies/companies.module';
 
@@ -11,15 +12,13 @@ import { HttpService } from './http/http.service';
 import { TransactionsService } from './transactions.service';
 
 import { Transaction } from './entities/transaction.entity';
-import { TicketExpirationService } from '../tickets/ticket-expiration.service';
-import { TicketsModule } from '../tickets/tickets.module';
 
 @Module({
   imports: [
     TypeOrmModule.forFeature([Transaction]),
     TravelsModule,
     CompaniesModule,
-    TicketsModule,
+    UsersModule, //! verifyPassword para descartar un pago
   ],
   controllers: [TransactionsController],
   providers: [CryptoService, HttpService, TransactionsService],

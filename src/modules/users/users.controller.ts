@@ -1,3 +1,4 @@
+// Nest framework
 import {
   Put,
   Get,
@@ -12,20 +13,26 @@ import {
 } from '@nestjs/common';
 import { ApiBearerAuth, ApiQuery, ApiTags } from '@nestjs/swagger';
 
-import { Auth, GetCompany, GetUser, Resource } from '../../auth/decorators';
-import { TwoFactorEnabledGuard } from '../../auth/guards';
+// Tipos (interfaces + enums)
 import { ValidResourses, ValidPermissions } from '../../common/enums';
 
+// DTOs
 import {
   CreateUserDto,
   UpdateUserDto,
   CreateUserAdminDto,
+  CurrentPasswordDto,
   UpdateUserPasswordDto,
   UpdateMyProfileDto,
   UpdateMyPasswordDto,
 } from './dto';
 
+// Entidades
 import { User } from './entities/user.entity';
+
+// Servicios / helpers
+import { Auth, GetCompany, GetUser, Resource } from '../../auth/decorators';
+import { TwoFactorEnabledGuard } from '../../auth/guards';
 import { UsersService } from './users.service';
 
 //!
@@ -167,12 +174,17 @@ export class UsersController {
   //?                               Reset_Two_Factor                                                 */
   //? ============================================================================================== */
 
-  //!
+  //! igual que las demás ediciones sensibles: quien resetea tiene el 2FA activo y confirma con su contraseña
+  @UseGuards(TwoFactorEnabledGuard)
   @Auth(ValidPermissions.UPDATE)
   //!
   @Patch(':id/2fa/reset')
-  resetTwoFactor(@Param('id', ParseIntPipe) id: number) {
-    return this.usersService.resetTwoFactor(id);
+  resetTwoFactor(
+    @Param('id', ParseIntPipe) id: number,
+    @Body() dto: CurrentPasswordDto,
+    @GetUser() user: User,
+  ) {
+    return this.usersService.resetTwoFactor(id, user.id, dto);
   }
 
   //? ============================================================================================== */

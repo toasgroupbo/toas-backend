@@ -1,20 +1,29 @@
+// Nest framework
 import {
-  BadRequestException,
-  ConflictException,
   Injectable,
+  ConflictException,
   NotFoundException,
+  BadRequestException,
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { DataSource, In, Not, Repository } from 'typeorm';
 
-import { handleDBExceptions } from 'src/common/helpers/handleDBExceptions';
+// Librerías externas
+import { In, Not, MoreThan, DataSource, Repository } from 'typeorm';
 
+// Tipos (interfaces + enums)
+import { TravelStatus } from '../travels/enums';
+
+// DTOs
 import { CreateOfficeDto, UpdateOfficeDto } from './dto';
 
+// Entidades
+import { Place } from './entities/place.entity';
 import { Office } from './entities/office.entity';
 import { Route } from '../routes/entities/route.entity';
 import { Travel } from '../travels/entities/travel.entity';
-import { TravelStatus } from '../travels/enums';
+
+// Servicios / helpers
+import { handleDBExceptions } from 'src/common/helpers/handleDBExceptions';
 
 @Injectable()
 export class OfficesService {
@@ -22,7 +31,7 @@ export class OfficesService {
     @InjectRepository(Office)
     private readonly officeRepository: Repository<Office>,
 
-    private dataSource: DataSource,
+    private readonly dataSource: DataSource,
   ) {}
 
   //? ============================================================================================== */
@@ -30,11 +39,19 @@ export class OfficesService {
   //? ============================================================================================== */
 
   async create(dto: CreateOfficeDto, companyId: number) {
+    const { placeId, ...data } = dto;
+
+    //! antes un lugar inexistente daba 409 con el texto de la FK
+    const placeExists = await this.dataSource.manager.existsBy(Place, {
+      id: placeId,
+    });
+    if (!placeExists) throw new NotFoundException('Place not found');
+
     try {
       const newOffice = this.officeRepository.create({
-        ...dto,
+        ...data,
         company: { id: companyId },
-        place: { id: dto.placeId },
+        place: { id: placeId },
       });
       return await this.officeRepository.save(newOffice);
     } catch (error) {
@@ -95,7 +112,7 @@ export class OfficesService {
       },
     });
 
-    if (!office) throw new NotFoundException();
+    if (!office) throw new NotFoundException('Office not found');
 
     const hasEnabledCashiers = office.cashiers?.some((c) => c.enabled);
 
@@ -107,19 +124,35 @@ export class OfficesService {
 
     //! Obtener IDs de rutas
     const routeIds = [
-      ...(office.origenRoutes?.map((r) => r.id) || []),
-      ...(office.destinationRoutes?.map((r) => r.id) || []),
+      ...new Set([
+        ...(office.origenRoutes?.map((r) => r.id) ?? []),
+        ...(office.destinationRoutes?.map((r) => r.id) ?? []),
+      ]),
     ];
 
-    const uniqueRouteIds = [...new Set(routeIds)];
-
-    if (uniqueRouteIds.length) {
+    //! mismo criterio que buses y empresas: bloquean los viajes sin cerrar y los cerrados con el bus
+    //! todavía en ruta. Antes un viaje CANCELADO bloqueaba la oficina para siempre (y uno en ruta no)
+    if (routeIds.length) {
       const hasActiveTravel = await this.dataSource.manager.exists(Travel, {
-        where: {
-          route: { id: In(uniqueRouteIds) },
-          enabled: true,
-          travel_status: Not(In([TravelStatus.CLOSED, TravelStatus.REJECTED])),
-        },
+        where: [
+          {
+            route: { id: In(routeIds) },
+            enabled: true,
+            travel_status: Not(
+              In([
+                TravelStatus.CLOSED,
+                TravelStatus.REJECTED,
+                TravelStatus.CANCELLED,
+              ]),
+            ),
+          },
+          {
+            route: { id: In(routeIds) },
+            enabled: true,
+            travel_status: TravelStatus.CLOSED,
+            arrival_time: MoreThan(new Date()),
+          },
+        ],
       });
 
       if (hasActiveTravel) {
@@ -131,12 +164,8 @@ export class OfficesService {
 
     await this.dataSource.transaction(async (manager) => {
       //! Deshabilitar rutas
-      if (uniqueRouteIds.length) {
-        await manager.update(
-          Route,
-          { id: In(uniqueRouteIds) },
-          { enabled: false },
-        );
+      if (routeIds.length) {
+        await manager.update(Route, { id: In(routeIds) }, { enabled: false });
       }
 
       //! Deshabilitar office

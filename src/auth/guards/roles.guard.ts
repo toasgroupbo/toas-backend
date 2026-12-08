@@ -11,7 +11,7 @@ import { META_RESOURCE } from '../decorators/resourse.decorator';
 
 import { ValidResourses, ValidPermissions } from '../../common/enums';
 
-import { User } from '../../modules/users/entities/user.entity';
+import { AuthRequest } from '../interfaces';
 
 @Injectable()
 export class RolesGuard implements CanActivate {
@@ -51,8 +51,8 @@ export class RolesGuard implements CanActivate {
     // 4. Obtención del usuario desde el request
     // --------------------------------------------------------------------------
 
-    const req = context.switchToHttp().getRequest();
-    const user: User = req.user;
+    const req = context.switchToHttp().getRequest<AuthRequest>();
+    const user = req.user;
 
     // --------------------------------------------------------------------------
     // 3. Validación de Usuario y Rol

@@ -1,12 +1,18 @@
-import { Injectable, InternalServerErrorException } from '@nestjs/common';
+// Nest framework
+import { Injectable } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
+
+// Librerías externas
 import { EntityManager, Repository } from 'typeorm';
 
-import { handleDBExceptions } from 'src/common/helpers/handleDBExceptions';
-
+// DTOs
 import { BillingDto } from './dto';
 
+// Entidades
 import { Billing } from './entities/billing.entity';
+
+// Servicios / helpers
+import { handleDBExceptions } from 'src/common/helpers/handleDBExceptions';
 
 @Injectable()
 export class BillingsService {
@@ -19,6 +25,8 @@ export class BillingsService {
   //?                              Create_Or_Update                                                  */
   //? ============================================================================================== */
 
+  //! una fila por CI, compartida entre ventas: si cambia el nombre se pisa.
+  //! por eso cada ticket guarda su propia copia en billingSnapshot
   async createOrUpdateBilling(
     dto: BillingDto,
     manager?: EntityManager,
@@ -41,7 +49,7 @@ export class BillingsService {
       return await repo.save(billing);
     } catch (error) {
       handleDBExceptions(error);
-      throw error;
+      throw error; //! inalcanzable (handleDBExceptions siempre lanza); TS no lo sabe sin el tipo never
     }
   }
 
@@ -49,7 +57,7 @@ export class BillingsService {
   //?                                       FindOne                                                  */
   //? ============================================================================================== */
 
-  async FindOne(ci: string) {
+  async findOne(ci: string) {
     return await this.billingRepository.findOneBy({ ci });
   }
 }

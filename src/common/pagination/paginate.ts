@@ -1,3 +1,4 @@
+// Librerías externas
 import {
   Repository,
   ObjectLiteral,
@@ -6,6 +7,8 @@ import {
   FindManyOptions,
   FindOptionsWhere,
 } from 'typeorm';
+
+// DTOs
 import { PaginationDto } from './pagination.dto';
 
 export async function paginate<T extends ObjectLiteral>(

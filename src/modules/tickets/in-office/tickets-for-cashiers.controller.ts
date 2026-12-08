@@ -1,29 +1,33 @@
+// Nest framework
 import {
   Get,
   Post,
   Body,
   Param,
+  Query,
   Controller,
   ParseIntPipe,
-  Query,
 } from '@nestjs/common';
 import { ApiBearerAuth, ApiQuery, ApiTags } from '@nestjs/swagger';
 
-import { Auth, GetUser, Resource } from '../../../auth/decorators';
-
+// Tipos (interfaces + enums)
 import { TicketStatus } from '../enums';
 import { ValidPermissions, ValidResourses } from 'src/common/enums';
 
+// DTOs
 import {
   CreateTicketInOfficeDto,
   AssignPassengersBatchInOfficeDto,
 } from '../dto';
 import { TicketForCashierFilterDto } from '../pagination/ticket-for-cashier-pagination.dto';
 
+// Entidades
+import { User } from '../../users/entities/user.entity';
+
+// Servicios / helpers
+import { Auth, GetUser, Resource } from '../../../auth/decorators';
 import { BillingsService } from '../billings.service';
 import { TicketsForCashierService } from './tickets-for-cashiers.service';
-
-import { User } from '../../users/entities/user.entity';
 
 //!
 @Resource(ValidResourses.TICKET_CASHIER)
@@ -59,7 +63,7 @@ export class TicketsForCashiersController {
   //!
   @Get('billing/:ci')
   findOneBilllingForCi(@Param('ci') ci: string) {
-    return this.billingsService.FindOne(ci);
+    return this.billingsService.findOne(ci);
   }
 
   //? ============================================================================================== */
@@ -136,7 +140,10 @@ export class TicketsForCashiersController {
   @Auth(ValidPermissions.UPDATE)
   //!
   @Post('assign-passenger')
-  assignOccupant(@Body() dto: AssignPassengersBatchInOfficeDto) {
-    return this.ticketsForCashierService.assignPassenger(dto);
+  assignOccupant(
+    @Body() dto: AssignPassengersBatchInOfficeDto,
+    @GetUser() cashier: User,
+  ) {
+    return this.ticketsForCashierService.assignPassenger(dto, cashier);
   }
 }

@@ -1,3 +1,4 @@
+// Librerías externas
 import {
   Column,
   Entity,
@@ -7,8 +8,10 @@ import {
   PrimaryGeneratedColumn,
 } from 'typeorm';
 
+// Tipos (interfaces + enums)
 import { BankCode } from '../enums/bank-code.enum';
 
+// Entidades
 import { Owner } from 'src/modules/owners/entities/owner.entity';
 import { Company } from 'src/modules/companies/entities/company.entity';
 

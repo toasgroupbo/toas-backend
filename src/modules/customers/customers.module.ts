@@ -1,9 +1,10 @@
-import { forwardRef, Module } from '@nestjs/common';
+import { Module } from '@nestjs/common';
 import { TypeOrmModule } from '@nestjs/typeorm';
 
 import { CustomersController } from './customers.controller';
 import { CustomersService } from './customers.service';
 import { Customer } from './entities/customer.entity';
+import { Ticket } from '../tickets/entities/ticket.entity';
 
 import { CustomersInAppController } from './in-app/customers-in-app.controller';
 import { CustomersInAppService } from './in-app/customers-in-app.service';
@@ -18,13 +19,15 @@ import { PenaltiesService } from './penalties.service';
 import { Penalty } from './entities/penalty.entity';
 
 import { WalletModule } from '../wallet/wallet.module';
-import { TicketsModule } from '../tickets/tickets.module';
+import { SettingsModule } from '../settings/settings.module';
 
+//! solo usa el repositorio de Ticket: antes importaba TicketsModule entero (con forwardRef,
+//! porque TicketsModule también importa este módulo)
 @Module({
   imports: [
-    TypeOrmModule.forFeature([Customer, Passenger, Penalty]),
+    TypeOrmModule.forFeature([Customer, Passenger, Penalty, Ticket]),
     WalletModule,
-    forwardRef(() => TicketsModule),
+    SettingsModule,
   ],
   controllers: [
     CustomersController,

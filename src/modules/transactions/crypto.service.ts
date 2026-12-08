@@ -1,96 +1,131 @@
-import { Injectable, OnModuleInit } from '@nestjs/common';
+// Nest framework
+import { Injectable, Logger, OnModuleInit } from '@nestjs/common';
+
+// Librerías externas
 import * as forge from 'node-forge';
-import * as path from 'path';
-import * as fs from 'fs';
 
-import { envs } from 'src/config/environments/environments';
-
+// Tipos (interfaces + enums)
 import { GetBatchDetailEncrypt } from './interfaces/toEncrypt/getbatchdetail-to-encrypt.interface';
 import { AuthorizedBachToEncrypt } from './interfaces/toEncrypt/authorizedbach-to-encrypt.interface';
 import { ProcessMultipleToEncrypt } from './interfaces/toEncrypt/processmultiple-to-encrypt.interface';
 
+// Constantes
+import { envs } from 'src/config/environments/environments';
+import { BcpCertificate } from '../certificates/certificates.constants';
+
+// Servicios / helpers
+import {
+  readPfx,
+  readCertificate,
+} from '../certificates/helpers/certificate-reader';
+import { ReloadableCertificate } from '../certificates/helpers/reloadable-certificate';
+
+interface EncryptedPayload {
+  data: string;
+  signature: string;
+}
+
+//! Cifrado del H2H del BCP (ver "Encriptar,FIrmar.pdf" del manual): AES-CBC con clave e IV
+//! derivados por PBKDF2 del public key de BUSINESS_PROD.crt, tanto para enviar como para leer
+//! las respuestas. La firma (SHA256) usa la clave privada de ENC_TOASS_PROD.pfx
 @Injectable()
 export class CryptoService implements OnModuleInit {
-  private businessCert: forge.pki.Certificate;
-  private encCert: forge.pki.Certificate;
-  private signingPrivateKey: forge.pki.PrivateKey;
-  private pfxEncBuffer: Buffer;
+  private readonly logger = new Logger(CryptoService.name);
+
+  //! se recargan solos cuando se sube uno nuevo (POST /multimedia/certificates). Si faltan o no abren,
+  //! la app arranca igual y solo fallan los pagos a dueños (antes la app no arrancaba)
+  private readonly businessCert = new ReloadableCertificate(
+    BcpCertificate.H2H_BUSINESS,
+    readCertificate,
+    this.logger,
+  );
+
+  private readonly signingKey = new ReloadableCertificate(
+    BcpCertificate.H2H_SIGNING,
+    (pfx) => readPfx(pfx, envs.H2H_PFX_PASSWORD).privateKey,
+    this.logger,
+  );
 
   onModuleInit() {
-    this.loadCertificates();
+    this.businessCert.refresh();
+    this.signingKey.refresh();
   }
+
   //? ============================================================================================== ?/
   //?                                     EncryptData                                                ?/
   //? ============================================================================================== ?/
 
-  encryptProcessMultiple(payload: ProcessMultipleToEncrypt): {
-    data: string;
-    signature: string;
-  } {
-    payload.companyId = +envs.H2H_COMPANYID;
-    payload.password = envs.H2H_PASSWORD_PAYLOAD;
-
-    const data = this.encryptPayload(payload);
-    const signature = this.signData(data);
-    return { data, signature };
+  //! se cifra una COPIA con las credenciales: antes se modificaba el payload recibido y, como
+  //! transactions.processRequest apunta al mismo objeto, la contraseña del H2H quedaba guardada en la BD
+  encryptProcessMultiple(payload: ProcessMultipleToEncrypt): EncryptedPayload {
+    return this.encryptAndSign({
+      ...payload,
+      companyId: +envs.H2H_COMPANYID,
+      password: envs.H2H_PASSWORD_PAYLOAD,
+    });
   }
 
   //? ============================================================================================== ?/
 
-  encryptAuthorizedBatch(payload: AuthorizedBachToEncrypt): {
-    data: string;
-    signature: string;
-  } {
-    payload.companyId = +envs.H2H_COMPANYID;
-    payload.password = envs.H2H_PASSWORD_PAYLOAD_AUTH;
-
-    const data = this.encryptPayload(payload);
-    const signature = this.signData(data);
-    return { data, signature };
+  encryptAuthorizedBatch(payload: AuthorizedBachToEncrypt): EncryptedPayload {
+    return this.encryptAndSign({
+      ...payload,
+      companyId: +envs.H2H_COMPANYID,
+      password: envs.H2H_PASSWORD_PAYLOAD_AUTH,
+    });
   }
 
   //? ============================================================================================== ?/
 
-  encryptGetBatchDetail(payload: GetBatchDetailEncrypt): {
-    data: string;
-    signature: string;
-  } {
-    payload.companyId = +envs.H2H_COMPANYID;
-    payload.password = envs.H2H_PASSWORD_PAYLOAD_AUTH;
-
-    const data = this.encryptPayload(payload);
-    const signature = this.signData(data);
-    return { data, signature };
+  encryptGetBatchDetail(payload: GetBatchDetailEncrypt): EncryptedPayload {
+    return this.encryptAndSign({
+      ...payload,
+      companyId: +envs.H2H_COMPANYID,
+      password: envs.H2H_PASSWORD_PAYLOAD_AUTH,
+    });
   }
 
   //? ============================================================================================== ?/
   //?                                     DecryptData                                                ?/
   //? ============================================================================================== ?/
 
-  decryptData<T = any>(
-    encryptedBase64: string,
-    useEncCert: boolean = false,
-  ): T {
-    if (useEncCert) {
-      return this.decryptResponse(encryptedBase64);
-    }
-
+  decryptData<T = unknown>(encryptedBase64: string): T {
     const encryptedBytes = forge.util.decode64(encryptedBase64);
-    const { key, iv } = this.deriveKeyAndIVFromBusiness();
+    const { key, iv } = this.deriveKeyAndIV(this.businessCert.get());
 
     const decipher = forge.cipher.createDecipher('AES-CBC', key);
     decipher.start({ iv });
     decipher.update(forge.util.createBuffer(encryptedBytes));
 
-    const success = decipher.finish();
-    if (!success) {
+    if (!decipher.finish()) {
       throw new Error('Decryption failed');
     }
 
     const decryptedBytes = decipher.output.getBytes();
     const result = Buffer.from(decryptedBytes, 'binary').toString('utf8');
 
-    return JSON.parse(result);
+    return JSON.parse(result) as T;
+  }
+
+  //? ============================================================================================== ?/
+
+  private encryptAndSign(payload: object): EncryptedPayload {
+    const data = this.encryptPayload(payload);
+    return { data, signature: this.signData(data) };
+  }
+
+  //? ============================================================================================== ?/
+
+  private encryptPayload(payload: object): string {
+    const dataBytes = forge.util.encodeUtf8(JSON.stringify(payload));
+    const { key, iv } = this.deriveKeyAndIV(this.businessCert.get());
+
+    const cipher = forge.cipher.createCipher('AES-CBC', key);
+    cipher.start({ iv });
+    cipher.update(forge.util.createBuffer(dataBytes));
+    cipher.finish();
+
+    return forge.util.encode64(cipher.output.getBytes());
   }
 
   //? ============================================================================================== ?/
@@ -98,148 +133,22 @@ export class CryptoService implements OnModuleInit {
   private signData(data: string): string {
     const md = forge.md.sha256.create();
     md.update(data, 'utf8');
-    const signature = (this.signingPrivateKey as any).sign(md);
+    const signature = (this.signingKey.get() as forge.pki.rsa.PrivateKey).sign(
+      md,
+    );
     return forge.util.encode64(signature);
   }
 
   //? ============================================================================================== ?/
 
-  // Cifrar para enviar al BCP (usa BUSINESS)
-  private encryptPayload<T = any>(payload: T): string {
-    const json = JSON.stringify(payload);
-    const dataBytes = forge.util.encodeUtf8(json);
-    const { key, iv } = this.deriveKeyAndIVFromBusiness();
-
-    const cipher = forge.cipher.createCipher('AES-CBC', key);
-    cipher.start({ iv });
-    cipher.update(forge.util.createBuffer(dataBytes));
-    cipher.finish();
-
-    const encrypted = forge.util.encode64(cipher.output.getBytes());
-    return encrypted;
-  }
-
-  //? ============================================================================================== ?/
-
-  // Descifrar respuesta del BCP (usa ENC_DESA)
-  private decryptResponse<T = any>(encryptedBase64: string): T {
-    const encryptedBytes = forge.util.decode64(encryptedBase64);
-    const { key, iv } = this.deriveKeyAndIVFromEncCert(); // ← Cambiado a ENC_DESA
-
-    const decipher = forge.cipher.createDecipher('AES-CBC', key);
-    decipher.start({ iv });
-    decipher.update(forge.util.createBuffer(encryptedBytes));
-
-    const success = decipher.finish();
-    if (!success) {
-      throw new Error('Decryption failed');
-    }
-
-    const decryptedBytes = decipher.output.getBytes();
-    const result = Buffer.from(decryptedBytes, 'binary').toString('utf8');
-
-    return JSON.parse(result);
-  }
-
-  //? ============================================================================================== ?/
-
-  private loadCertificates() {
-    try {
-      // 1. Cargar certificado BUSINESS
-      const businessCertPath = path.join(
-        process.cwd(),
-        'static',
-        'certs',
-        'BUSINESS_PROD.crt', //'BUSINESS.crt',
-      );
-      this.businessCert = this.loadCertificate(businessCertPath);
-
-      // 2. Cargar PFX
-      const pfxPath = path.join(
-        process.cwd(),
-        'static',
-        'certs',
-        'ENC_TOASS_PROD.pfx', //'ENC_DESA.pfx',
-      );
-      this.pfxEncBuffer = fs.readFileSync(pfxPath);
-
-      // 3. Extraer clave privada y certificado del PFX
-      const { privateKey, certificate } = this.extractFromPfx(
-        this.pfxEncBuffer,
-        envs.H2H_PFX_PASSWORD,
-      );
-      this.signingPrivateKey = privateKey;
-      this.encCert = certificate; // ← Guardar certificado para descifrar respuestas
-    } catch (error) {
-      throw error;
-    }
-  }
-
-  //? ============================================================================================== ?/
-
-  private loadCertificate(certPath: string): forge.pki.Certificate {
-    const buffer = fs.readFileSync(certPath);
-    const content = buffer.toString('utf8');
-
-    if (content.includes('BEGIN CERTIFICATE')) {
-      return forge.pki.certificateFromPem(content.trim());
-    }
-
-    const asn1 = forge.asn1.fromDer(buffer.toString('binary'));
-    return forge.pki.certificateFromAsn1(asn1);
-  }
-
-  //? ============================================================================================== ?/
-
-  private extractFromPfx(
-    pfxBuffer: Buffer,
-    password: string,
-  ): { privateKey: forge.pki.PrivateKey; certificate: forge.pki.Certificate } {
-    const p12Asn1 = forge.asn1.fromDer(pfxBuffer.toString('binary'));
-    const p12 = forge.pkcs12.pkcs12FromAsn1(p12Asn1, password);
-
-    let privateKey: forge.pki.PrivateKey | null = null;
-    let certificate: forge.pki.Certificate | null = null;
-
-    p12.safeContents.forEach((safeContent) => {
-      safeContent.safeBags.forEach((safeBag) => {
-        if (safeBag.key) {
-          privateKey = safeBag.key;
-        }
-        if (safeBag.cert) {
-          certificate = safeBag.cert;
-        }
-      });
-    });
-
-    if (!privateKey || !certificate) {
-      throw new Error('No se pudo extraer clave privada o certificado del PFX');
-    }
-
-    return { privateKey, certificate };
-  }
-
-  //? ============================================================================================== ?/
-
-  // Derivar clave usando certificado BUSINESS (para enviar datos)
-  private deriveKeyAndIVFromBusiness(): { key: string; iv: string } {
-    return this.deriveKeyAndIVFromCertificate(this.businessCert);
-  }
-
-  //? ============================================================================================== ?/
-
-  // Derivar clave usando certificado ENC_DESA (para recibir/descifrar respuestas)
-  private deriveKeyAndIVFromEncCert(): { key: string; iv: string } {
-    return this.deriveKeyAndIVFromCertificate(this.encCert);
-  }
-
-  //? ============================================================================================== ?/
-
-  private deriveKeyAndIVFromCertificate(cert: forge.pki.Certificate): {
+  private deriveKeyAndIV(cert: forge.pki.Certificate): {
     key: string;
     iv: string;
   } {
-    const rsaPublicKeyAsn1 = forge.pki.publicKeyToRSAPublicKey(cert.publicKey);
+    //! los tipos de node-forge devuelven any acá
+    const rsaPublicKeyAsn1 = forge.pki.publicKeyToRSAPublicKey(
+      cert.publicKey,
+    ) as forge.asn1.Asn1;
     const publicKeyDer = forge.asn1.toDer(rsaPublicKeyAsn1).bytes();
 
     const md = forge.md.sha256.create();
@@ -253,23 +162,5 @@ export class CryptoService implements OnModuleInit {
       key: derived.slice(0, 32),
       iv: derived.slice(32, 48),
     };
-  }
-
-  //? ============================================================================================== ?/
-
-  verifySignature(
-    data: string,
-    signature: string,
-    certificate?: forge.pki.Certificate,
-  ): boolean {
-    const md = forge.md.sha256.create();
-    md.update(data, 'utf8');
-    const decodedSignature = forge.util.decode64(signature);
-    const cert = certificate || this.businessCert;
-
-    return (cert.publicKey as any).verify(
-      md.digest().bytes(),
-      decodedSignature,
-    );
   }
 }

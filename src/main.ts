@@ -1,20 +1,26 @@
+// Nest framework
 import { NestFactory } from '@nestjs/core';
 import { Logger, ValidationPipe } from '@nestjs/common';
 import { NestExpressApplication } from '@nestjs/platform-express';
-import { AppModule } from './app.module';
-import { envs } from './config/environments/environments';
+
+// Librerías externas
 import { randomUUID } from 'crypto';
+
+// Constantes
+import { envs } from './config/environments/environments';
+
+// Servicios / helpers
+import { AppModule } from './app.module';
 import { setupSwagger } from './config/swagger/swagger.config';
 
 async function main() {
   const app = await NestFactory.create<NestExpressApplication>(AppModule);
 
-  const logger = new Logger('TOAS');
+  const logger = new Logger('Bootstrap');
 
-  //! errores de version de node en dockploy
+  //! errores de version de node en dockploy (Node < 19 no tiene globalThis.crypto)
   if (!globalThis.crypto) {
-    // @ts-ignores
-    globalThis.crypto = { randomUUID };
+    Object.defineProperty(globalThis, 'crypto', { value: { randomUUID } });
   }
 
   //! cors global enable
@@ -25,7 +31,8 @@ async function main() {
 
   app.setGlobalPrefix('api');
 
-  setupSwagger(app);
+  //! SWAGGER_ENABLED=false para no publicar /api/docs en producción
+  if (envs.SWAGGER_ENABLED) setupSwagger(app);
 
   app.useGlobalPipes(
     new ValidationPipe({
@@ -35,7 +42,29 @@ async function main() {
     }),
   );
 
-  await app.listen(envs.PORT ?? process.env.PORT);
+  await app.listen(envs.PORT);
   logger.log(`🚀 Server is running on: http://localhost:${envs.PORT}/api`);
+
+  //! si llega a producción, cada QR cobra el monto de prueba en lugar del precio real
+  if (envs.QR_TEST_AMOUNT > 0) {
+    logger.warn(
+      `⚠️ QR_TEST_AMOUNT activo: los QR del BCP cobran ${envs.QR_TEST_AMOUNT} Bs en lugar del precio real`,
+    );
+  }
+
+  //! sin una URL completa, el link del mail de "recuperar contraseña" no abre
+  if (!isFullUrl(envs.FRONTEND_URL)) {
+    logger.warn(
+      `⚠️ FRONTEND_URL no es una URL completa ("${envs.FRONTEND_URL ?? ''}"): el link de recuperar contraseña no va a funcionar`,
+    );
+  }
 }
-main();
+
+function isFullUrl(value?: string): boolean {
+  try {
+    return Boolean(value && new URL(value).host);
+  } catch {
+    return false;
+  }
+}
+void main();

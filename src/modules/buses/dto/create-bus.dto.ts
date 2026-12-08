@@ -34,7 +34,6 @@ export class CreateBusDto {
   })
   @IsArray()
   @IsEnum(Equipment, { each: true })
-  @Type(() => String)
   equipment: Equipment[];
 
   @ApiProperty({ example: '/api/files/imagen1.jpeg' })

@@ -1,8 +1,11 @@
+// Nest framework
 import { BadRequestException, Injectable } from '@nestjs/common';
-import { envs } from 'src/config/environments/environments';
 import { InjectRepository } from '@nestjs/typeorm';
-import { Repository, EntityManager, MoreThan, LessThan } from 'typeorm';
 
+// Librerías externas
+import { Repository, EntityManager } from 'typeorm';
+
+// Entidades
 import {
   TransactionType,
   WalletTransaction,
@@ -12,6 +15,27 @@ import { PaymentQR } from '../payments/entities/payment-qr.entity';
 import { Ticket } from 'src/modules/tickets/entities/ticket.entity';
 import { Customer } from 'src/modules/customers/entities/customer.entity';
 
+// Servicios / helpers
+import { SettingsService } from '../settings/settings.service';
+
+//! por qué se devuelve un débito de wallet (queda en el metadata del débito y del ajuste)
+export type WalletRestoreReason =
+  | 'ticket_expired'
+  | 'ticket_cancelled'
+  | 'travel_cancelled'
+  | 'travel_closed'
+  | 'qr_generation_failed';
+
+//! los montos se operan en centavos: con decimales en punto flotante, 50 - 20.3 deja un
+//! resto de 0.000000000000003 y la compra fallaba con "Insufficient wallet balance"
+const toCents = (value: string | number | null | undefined): number =>
+  Math.round(Number(value ?? 0) * 100);
+const fromCents = (cents: number): string => (cents / 100).toFixed(2);
+
+//! Modelo: cada CREDIT es un "bolsillo" con remainingAmount y expiresAt; las compras consumen
+//! los que vencen antes (FIFO) y cada DEBIT guarda en metadata.usedCredits de dónde sacó.
+//! El saldo real es la suma de los créditos vigentes; wallet.balance y balanceAfter se
+//! recalculan desde ahí en cada escritura (antes no descontaban los créditos vencidos)
 @Injectable()
 export class WalletService {
   constructor(
@@ -20,6 +44,8 @@ export class WalletService {
 
     @InjectRepository(WalletTransaction)
     private readonly transactionRepository: Repository<WalletTransaction>,
+
+    private readonly settingsService: SettingsService,
   ) {}
 
   //* ============================================================================================== */
@@ -37,30 +63,121 @@ export class WalletService {
   }
 
   //* ============================================================================================== */
-  //*                                    Get or Create Wallet                                        */
-  //* ============================================================================================== */
 
-  async getOrCreateWallet(
+  //! solo lectura: no crea la wallet (antes, abrir el saldo o el listado de clientes creaba filas)
+  private async findWallet(
     customer: Customer,
     manager?: EntityManager,
+  ): Promise<Wallet | null> {
+    return this.getWalletRepo(manager).findOne({
+      where: { customer: { id: customer.id } },
+    });
+  }
+
+  //* ============================================================================================== */
+
+  //! para escribir: bloquea la fila de la wallet (o la crea) hasta el fin de la transacción.
+  //! Serializa todas las operaciones de un mismo cliente (p. ej. una recarga que llega mientras compra)
+  private async lockWallet(
+    customer: Customer,
+    manager: EntityManager,
   ): Promise<Wallet> {
     const walletRepo = this.getWalletRepo(manager);
 
-    let wallet = await walletRepo.findOne({
-      where: { customer: { id: customer.id } },
-      relations: { customer: true },
+    const selectForUpdate = () =>
+      walletRepo
+        .createQueryBuilder('wallet')
+        .setLock('pessimistic_write')
+        .where('wallet.customerId = :customerId', { customerId: customer.id })
+        .getOne();
+
+    const wallet = await selectForUpdate();
+    if (wallet) return wallet;
+
+    //! ON CONFLICT DO NOTHING (unique de customerId del OneToOne): si dos pedidos crean la wallet del
+    //! mismo cliente a la vez, el segundo ya no falla con duplicate key (y su transacción entera
+    //! con él); espera al primero y bloquea la fila que quedó
+    await walletRepo
+      .createQueryBuilder()
+      .insert()
+      .into(Wallet)
+      .values({ customer: { id: customer.id }, balance: '0' })
+      .orIgnore()
+      .execute();
+
+    const created = await selectForUpdate();
+    if (!created) {
+      throw new Error(`Could not create wallet for customer ${customer.id}`);
+    }
+    return created;
+  }
+
+  //* ============================================================================================== */
+
+  //! suma de los créditos vigentes, en centavos. Dentro de una transacción ve los cambios propios
+  private async availableCents(
+    walletId: number,
+    manager?: EntityManager,
+  ): Promise<number> {
+    const result = await this.getTransactionRepo(manager)
+      .createQueryBuilder('credit')
+      .select('COALESCE(SUM(credit.remainingAmount), 0)', 'total')
+      .where('credit.walletId = :walletId', { walletId })
+      .andWhere('credit.remainingAmount > 0')
+      .andWhere('credit.expiresAt > NOW()')
+      .getRawOne<{ total: string }>();
+
+    return toCents(result?.total);
+  }
+
+  //* ============================================================================================== */
+
+  //! vigencia configurable en Settings (antes BALANCE_EXPIRATION_DAYS). Se fija al crear el
+  //! crédito: cambiar la configuración no mueve el vencimiento de los créditos que ya existen
+  private async newCreditExpiry(manager?: EntityManager): Promise<Date> {
+    const { walletValidityDays } =
+      await this.settingsService.getAppParams(manager);
+
+    const expiresAt = new Date();
+    expiresAt.setDate(expiresAt.getDate() + walletValidityDays);
+    return expiresAt;
+  }
+
+  //* ============================================================================================== */
+
+  //! agrega un CREDIT (bolsillo nuevo) y actualiza wallet.balance. La wallet tiene que venir bloqueada
+  private async addCredit(
+    wallet: Wallet,
+    manager: EntityManager,
+    data: {
+      amountCents: number;
+      ticket?: Ticket;
+      paymentQr?: PaymentQR;
+      metadata: Record<string, unknown>;
+    },
+  ): Promise<WalletTransaction> {
+    const transactionRepo = this.getTransactionRepo(manager);
+
+    const balanceAfter = fromCents(
+      (await this.availableCents(wallet.id, manager)) + data.amountCents,
+    );
+
+    const transaction = transactionRepo.create({
+      wallet,
+      type: TransactionType.CREDIT,
+      amount: fromCents(data.amountCents),
+      remainingAmount: fromCents(data.amountCents),
+      balanceAfter,
+      expiresAt: await this.newCreditExpiry(manager),
+      ticket: data.ticket,
+      paymentQr: data.paymentQr,
+      metadata: data.metadata,
     });
 
-    if (!wallet) {
-      wallet = walletRepo.create({
-        customer,
-        balance: '0',
-      });
+    wallet.balance = balanceAfter;
 
-      wallet = await walletRepo.save(wallet);
-    }
-
-    return wallet;
+    await this.getWalletRepo(manager).save(wallet);
+    return transactionRepo.save(transaction);
   }
 
   //* ============================================================================================== */
@@ -71,88 +188,74 @@ export class WalletService {
     customer: Customer;
     amount: number;
     correlationId: string;
-    paymentData: any;
+    paymentData: unknown;
     paymentQr: PaymentQR;
     manager: EntityManager;
+    //! 'late_ticket_payment': QR de un ticket pagado cuando el ticket ya había vencido o se canceló
+    reason?: 'wallet_recharge' | 'late_ticket_payment';
+    ticketId?: number;
   }) {
-    const { customer, amount, correlationId, paymentData, manager } = data;
+    const {
+      customer,
+      amount,
+      correlationId,
+      paymentData,
+      manager,
+      reason = 'wallet_recharge',
+      ticketId,
+    } = data;
 
-    const walletRepo = this.getWalletRepo(manager);
-    const transactionRepo = this.getTransactionRepo(manager);
+    const wallet = await this.lockWallet(customer, manager);
 
-    const wallet = await this.getOrCreateWallet(customer, manager);
-
-    // Verificar idempotencia (evitar doble abono)
-    const existingTransaction = await transactionRepo.findOne({
+    //! idempotencia: un solo crédito por correlationId en cada wallet (el lock de arriba evita
+    //! que dos avisos simultáneos lleguen a crear los dos)
+    const existingTransaction = await this.getTransactionRepo(manager).findOne({
       where: {
         wallet: { id: wallet.id },
-        metadata: {
-          correlationId,
-        },
+        metadata: { correlationId },
       },
     });
 
-    if (existingTransaction) {
-      return existingTransaction;
-    }
+    if (existingTransaction) return existingTransaction;
 
-    const expiresAt = new Date();
-    expiresAt.setDate(expiresAt.getDate() + envs.BALANCE_EXPIRATION_DAYS);
-
-    const currentBalance = Number(wallet.balance);
-    const newBalance = currentBalance + amount;
-
-    const transaction = transactionRepo.create({
-      wallet,
-      type: TransactionType.CREDIT,
-      amount: amount.toString(),
-      remainingAmount: amount.toString(),
-      balanceAfter: newBalance.toString(),
-      expiresAt,
+    return this.addCredit(wallet, manager, {
+      amountCents: toCents(amount),
+      paymentQr: data.paymentQr,
       metadata: {
-        reason: 'wallet_recharge',
+        reason,
         correlationId,
         paymentData,
+        ...(ticketId && { ticketId }),
       },
-      paymentQr: data.paymentQr,
     });
-
-    wallet.balance = newBalance.toString();
-
-    await walletRepo.save(wallet);
-    await transactionRepo.save(transaction);
-
-    return transaction;
   }
 
   //* ============================================================================================== */
   //*                                Credit from Ticket Cancel                                       */
   //* ============================================================================================== */
 
+  //! devuelve TODO lo pagado (wallet + QR) como crédito nuevo, menos la comisión si corresponde
   async creditFromTicketCancel(
     ticket: Ticket,
     customer: Customer,
     applyCommissionPenalty: boolean,
-    manager?: EntityManager,
+    manager: EntityManager,
   ) {
-    const walletRepo = this.getWalletRepo(manager);
-    const transactionRepo = this.getTransactionRepo(manager);
+    const commissionCents = applyCommissionPenalty
+      ? toCents(ticket.commission)
+      : 0;
 
-    const wallet = await this.getOrCreateWallet(customer, manager);
+    const amountCents =
+      toCents(ticket.wallet_amount) +
+      toCents(ticket.qr_amount) -
+      commissionCents;
 
-    let comision = 0;
+    if (amountCents <= 0) return null;
 
-    if (applyCommissionPenalty) {
-      comision = Number(ticket.commission);
-    }
-
-    const amount =
-      Number(ticket.wallet_amount) + Number(ticket.qr_amount) - comision;
-
-    if (amount <= 0) return null;
+    const wallet = await this.lockWallet(customer, manager);
 
     // idempotencia
-    const existingCredit = await transactionRepo.findOne({
+    const existingCredit = await this.getTransactionRepo(manager).findOne({
       where: {
         wallet: { id: wallet.id },
         ticket: { id: ticket.id },
@@ -162,19 +265,8 @@ export class WalletService {
 
     if (existingCredit) return existingCredit;
 
-    const expiresAt = new Date();
-    expiresAt.setDate(expiresAt.getDate() + envs.BALANCE_EXPIRATION_DAYS);
-
-    const currentBalance = Number(wallet.balance);
-    const newBalance = currentBalance + amount;
-
-    const transaction = transactionRepo.create({
-      wallet,
-      type: TransactionType.CREDIT,
-      amount: amount.toString(),
-      remainingAmount: amount.toString(),
-      balanceAfter: newBalance.toString(),
-      expiresAt,
+    return this.addCredit(wallet, manager, {
+      amountCents,
       ticket,
       metadata: {
         reason: 'ticket_cancelled',
@@ -184,113 +276,36 @@ export class WalletService {
         cancelledAt: new Date().toISOString(),
       },
     });
-
-    wallet.balance = newBalance.toString();
-
-    await walletRepo.save(wallet);
-    await transactionRepo.save(transaction);
-
-    return transaction;
   }
 
   //* ============================================================================================== */
   //*                                 Consume Wallet (FIFO)                                          */
   //* ============================================================================================== */
 
-  /* async consumeForTicket(data: {
-    customer: Customer;
-    ticket: Ticket;
-    amount: number;
-    manager?: EntityManager;
-  }): Promise<number> {
-    if (data.amount <= 0) return 0;
-
-    const walletRepo = this.getWalletRepo(data.manager);
-    const transactionRepo = this.getTransactionRepo(data.manager);
-
-    const wallet = await this.getOrCreateWallet(data.customer, data.manager);
-
-    // Verificar saldo suficiente ANTES de consumir
-    let availableBalance = await this.getAvailableBalance(
-      data.customer,
-      data.manager,
-    );
-    if (availableBalance < data.amount) {
-      throw new BadRequestException(
-        `Insufficient wallet balance. Available: ${availableBalance.toFixed(2)}, Required: ${data.amount.toFixed(2)}`,
-      );
-    }
-
-    let remaining = data.amount;
-    const usedCredits: { creditId: number; amount: number }[] = [];
-
-    const credits = await transactionRepo
-      .createQueryBuilder('credit')
-      .setLock('pessimistic_write')
-      .where('credit.walletId = :walletId', { walletId: wallet.id })
-      .andWhere('credit.remainingAmount > 0')
-      .andWhere('credit.expiresAt > :now', { now: new Date() })
-      .orderBy('credit.expiresAt', 'ASC')
-      .getMany();
-
-    for (const credit of credits) {
-      if (remaining <= 0) break;
-
-      const creditRemaining = Number(credit.remainingAmount);
-      const used = Math.min(creditRemaining, remaining);
-
-      credit.remainingAmount = (creditRemaining - used).toString();
-      await transactionRepo.save(credit);
-
-      usedCredits.push({
-        creditId: credit.id,
-        amount: used,
-      });
-
-      remaining -= used;
-    }
-
-    const usedTotal = data.amount - remaining;
-
-    if (usedTotal > 0) {
-      const currentBalance = Number(wallet.balance);
-      const newBalance = currentBalance - usedTotal;
-
-      // Crear transacción DEBIT con el ticket asociado
-      const debit = transactionRepo.create({
-        wallet,
-        type: TransactionType.DEBIT,
-        amount: usedTotal.toString(),
-        balanceAfter: newBalance.toString(),
-        ticket: data.ticket, // ← Ticket asociado directamente
-        metadata: {
-          usedCredits,
-          totalAmount: usedTotal,
-          consumedAt: new Date().toISOString(),
-        },
-      });
-
-      wallet.balance = newBalance.toString();
-
-      await walletRepo.save(wallet);
-      await transactionRepo.save(debit);
-    }
-
-    return usedTotal;
-  } */
-
   async consumeForTicket(data: {
     customer: Customer;
     ticket: Ticket;
     amount: number;
-    manager?: EntityManager;
+    manager: EntityManager;
   }): Promise<number> {
-    const walletRepo = this.getWalletRepo(data.manager);
-    const transactionRepo = this.getTransactionRepo(data.manager);
+    const { customer, ticket, manager } = data;
+    const transactionRepo = this.getTransactionRepo(manager);
 
-    const wallet = await this.getOrCreateWallet(data.customer, data.manager);
+    const wallet = await this.lockWallet(customer, manager);
 
-    let remaining = data.amount;
+    //! red de seguridad: un ticket se debita una sola vez mientras su débito no se haya devuelto
+    const activeDebit = await transactionRepo
+      .createQueryBuilder('tx')
+      .where('tx.walletId = :walletId', { walletId: wallet.id })
+      .andWhere('tx.ticketId = :ticketId', { ticketId: ticket.id })
+      .andWhere('tx.type = :type', { type: TransactionType.DEBIT })
+      .andWhere(`(tx.metadata ->> 'reversedAt') IS NULL`)
+      .getOne();
+
+    if (activeDebit) return Number(activeDebit.amount);
+
+    const amountCents = toCents(data.amount);
+    let remainingCents = amountCents;
     const usedCredits: { creditId: number; amount: number }[] = [];
 
     const credits = await transactionRepo
@@ -298,146 +313,162 @@ export class WalletService {
       .setLock('pessimistic_write')
       .where('credit.walletId = :walletId', { walletId: wallet.id })
       .andWhere('credit.remainingAmount > 0')
-      .andWhere('credit.expiresAt > :now', { now: new Date() })
+      .andWhere('credit.expiresAt > NOW()')
       .orderBy('credit.expiresAt', 'ASC')
       .getMany();
 
     for (const credit of credits) {
-      if (remaining <= 0) break;
+      if (remainingCents <= 0) break;
 
-      const creditRemaining = Number(credit.remainingAmount);
-      const used = Math.min(creditRemaining, remaining);
+      const creditCents = toCents(credit.remainingAmount);
+      const usedCents = Math.min(creditCents, remainingCents);
 
-      credit.remainingAmount = (creditRemaining - used).toString();
+      credit.remainingAmount = fromCents(creditCents - usedCents);
       await transactionRepo.save(credit);
 
-      usedCredits.push({
-        creditId: credit.id,
-        amount: used,
-      });
-
-      remaining -= used;
+      usedCredits.push({ creditId: credit.id, amount: usedCents / 100 });
+      remainingCents -= usedCents;
     }
 
-    const usedTotal = data.amount - remaining;
-
-    // VALIDACIÓN CRÍTICA
-    if (remaining > 0) {
+    //! VALIDACIÓN CRÍTICA: si no alcanza, el throw hace rollback de los créditos ya tocados
+    if (remainingCents > 0) {
       throw new BadRequestException('Insufficient wallet balance');
     }
 
-    if (usedTotal > 0) {
-      const currentBalance = Number(wallet.balance);
-      const newBalance = currentBalance - usedTotal;
+    const usedCents = amountCents - remainingCents;
+
+    if (usedCents > 0) {
+      const balanceAfter = fromCents(
+        await this.availableCents(wallet.id, manager),
+      );
 
       const debit = transactionRepo.create({
         wallet,
         type: TransactionType.DEBIT,
-        amount: usedTotal.toString(),
-        balanceAfter: newBalance.toString(),
-        ticket: data.ticket,
+        amount: fromCents(usedCents),
+        balanceAfter,
+        ticket,
         metadata: {
           usedCredits,
-          totalAmount: usedTotal,
+          totalAmount: usedCents / 100,
           consumedAt: new Date().toISOString(),
         },
       });
 
-      wallet.balance = newBalance.toString();
+      wallet.balance = balanceAfter;
 
-      await walletRepo.save(wallet);
+      await this.getWalletRepo(manager).save(wallet);
       await transactionRepo.save(debit);
     }
 
-    return usedTotal;
+    return usedCents / 100;
   }
 
   //* ============================================================================================== */
   //*                             Restore Credits from Expired Ticket                                */
   //* ============================================================================================== */
 
+  //! devuelve a la wallet lo que se debitó para un ticket que no llegó a pagarse (vencido,
+  //! cancelado, viaje cancelado o falla del banco). La plata vuelve a los créditos de donde salió;
+  //! si alguno ya venció, esa parte va a un crédito nuevo con vencimiento nuevo (si no, se perdía)
   async restoreCreditsFromExpiredTicket(
     ticket: Ticket,
     buyer: Customer,
     manager: EntityManager,
+    reason: WalletRestoreReason = 'ticket_expired',
   ): Promise<void> {
-    const walletRepo = this.getWalletRepo(manager);
     const transactionRepo = this.getTransactionRepo(manager);
 
-    const wallet = await this.getOrCreateWallet(buyer, manager);
+    const wallet = await this.lockWallet(buyer, manager);
 
-    // Buscar el DEBIT asociado a este ticket con lock
-    const debit = await transactionRepo
+    //! TODOS los débitos del ticket sin revertir: si el banco falló y se reintentó hay más de
+    //! uno (antes se tomaba uno cualquiera y podía ser el ya devuelto)
+    const debits = await transactionRepo
       .createQueryBuilder('tx')
       .setLock('pessimistic_write')
       .where('tx.walletId = :walletId', { walletId: wallet.id })
       .andWhere('tx.ticketId = :ticketId', { ticketId: ticket.id })
       .andWhere('tx.type = :type', { type: TransactionType.DEBIT })
-      .getOne();
+      .andWhere(`(tx.metadata ->> 'reversedAt') IS NULL`)
+      .getMany();
 
-    if (!debit) return;
+    if (debits.length === 0) return;
 
-    // Idempotencia
-    if (debit.metadata?.reversedAt) {
-      return;
+    const now = new Date();
+
+    for (const debit of debits) {
+      const usedCredits = debit.metadata?.usedCredits ?? [];
+
+      let restoredCents = 0;
+      let toNewCreditCents = 0;
+
+      for (const uc of usedCredits) {
+        const usedCents = toCents(uc.amount);
+
+        const originalCredit = await transactionRepo
+          .createQueryBuilder('credit')
+          .setLock('pessimistic_write')
+          .where('credit.id = :id', { id: uc.creditId })
+          .getOne();
+
+        const isStillValid =
+          !!originalCredit &&
+          (!originalCredit.expiresAt || originalCredit.expiresAt > now);
+
+        if (isStillValid) {
+          originalCredit.remainingAmount = fromCents(
+            toCents(originalCredit.remainingAmount) + usedCents,
+          );
+          await transactionRepo.save(originalCredit);
+        } else {
+          toNewCreditCents += usedCents;
+        }
+
+        restoredCents += usedCents;
+      }
+
+      debit.metadata = {
+        ...debit.metadata,
+        reversedAt: now.toISOString(),
+        reversedBecause: reason,
+      };
+      await transactionRepo.save(debit);
+
+      if (toNewCreditCents > 0) {
+        await this.addCredit(wallet, manager, {
+          amountCents: toNewCreditCents,
+          ticket,
+          metadata: {
+            reason: 'restored_from_expired_credit',
+            originalDebitId: debit.id,
+            restoreReason: reason,
+          },
+        });
+      }
+
+      const balanceAfter = fromCents(
+        await this.availableCents(wallet.id, manager),
+      );
+      wallet.balance = balanceAfter;
+      await this.getWalletRepo(manager).save(wallet);
+
+      //! fila de auditoría (no se muestra en el historial)
+      await transactionRepo.save(
+        transactionRepo.create({
+          wallet,
+          type: TransactionType.EXPIRED,
+          amount: fromCents(restoredCents),
+          balanceAfter,
+          ticket,
+          metadata: {
+            originalDebitId: debit.id,
+            restoredCredits: usedCredits,
+            movedToNewCredit: fromCents(toNewCreditCents),
+            reason,
+          },
+        }),
+      );
     }
-
-    const usedCredits =
-      (debit.metadata?.usedCredits as { creditId: number; amount: number }[]) ||
-      [];
-
-    let restoredTotal = 0;
-
-    for (const uc of usedCredits) {
-      const originalCredit = await transactionRepo
-        .createQueryBuilder('credit')
-        .setLock('pessimistic_write')
-        .where('credit.id = :id', { id: uc.creditId })
-        .getOne();
-
-      if (!originalCredit) continue;
-
-      const currentRemaining = Number(originalCredit.remainingAmount);
-      const restoredAmount = Number(uc.amount);
-
-      originalCredit.remainingAmount = (
-        currentRemaining + restoredAmount
-      ).toString();
-
-      await transactionRepo.save(originalCredit);
-
-      restoredTotal += restoredAmount;
-    }
-
-    // Actualizar balance de wallet
-    const currentBalance = Number(wallet.balance);
-
-    wallet.balance = (currentBalance + restoredTotal).toString();
-
-    // Marcar el DEBIT como revertido
-    debit.metadata = {
-      ...debit.metadata,
-      reversedAt: new Date().toISOString(),
-      reversedBecause: 'ticket_expired',
-    };
-
-    // Crear transacción de auditoría
-    const adjustment = transactionRepo.create({
-      wallet,
-      type: TransactionType.EXPIRED,
-      amount: restoredTotal.toString(),
-      balanceAfter: wallet.balance,
-      ticket,
-      metadata: {
-        originalDebitId: debit.id,
-        restoredCredits: usedCredits,
-        reason: 'ticket_expired',
-      },
-    });
-
-    await walletRepo.save(wallet);
-    await transactionRepo.save(debit);
-    await transactionRepo.save(adjustment);
   }
 
   //* ============================================================================================== */
@@ -448,48 +479,67 @@ export class WalletService {
     customer: Customer;
     manager?: EntityManager;
   }): Promise<number> {
-    const transactionRepo = this.getTransactionRepo(data.manager);
-    const wallet = await this.getOrCreateWallet(data.customer, data.manager);
+    const wallet = await this.findWallet(data.customer, data.manager);
+    if (!wallet) return 0;
 
-    const credits = await transactionRepo.find({
-      where: {
-        wallet: { id: wallet.id },
-        remainingAmount: MoreThan('0'),
-        expiresAt: MoreThan(new Date()),
-      },
-      order: {
-        expiresAt: 'ASC',
-      },
-    });
+    return (await this.availableCents(wallet.id, data.manager)) / 100;
+  }
 
-    let balance = 0;
+  //* ============================================================================================== */
 
-    for (const credit of credits) {
-      balance += Number(credit.remainingAmount);
+  //! saldo vigente de varios clientes en una sola consulta (listado del panel; antes eran 2 por
+  //! cliente). Un cliente sin wallet o sin créditos vigentes no aparece en el Map (saldo 0)
+  async getAvailableBalances(
+    customerIds: number[],
+  ): Promise<Map<number, number>> {
+    const balances = new Map<number, number>();
+    if (!customerIds.length) return balances;
+
+    const rows = await this.transactionRepository
+      .createQueryBuilder('credit')
+      .innerJoin('credit.wallet', 'wallet')
+      .select('wallet.customerId', 'customerId')
+      .addSelect('COALESCE(SUM(credit.remainingAmount), 0)', 'total')
+      .where('wallet.customerId IN (:...customerIds)', { customerIds })
+      .andWhere('credit.remainingAmount > 0')
+      .andWhere('credit.expiresAt > NOW()')
+      .groupBy('wallet.customerId')
+      .getRawMany<{ customerId: number; total: string }>();
+
+    for (const row of rows) {
+      balances.set(Number(row.customerId), toCents(row.total) / 100);
     }
+    return balances;
+  }
 
-    return parseFloat(balance.toFixed(2));
+  //* ============================================================================================== */
+
+  //! saldo vigente sumado de todos los clientes con cuenta activa (total del listado del panel;
+  //! antes se cargaban todos los clientes y se hacían 2 consultas por cada uno)
+  async getTotalAvailableBalance(): Promise<number> {
+    const result = await this.transactionRepository
+      .createQueryBuilder('credit')
+      .innerJoin('credit.wallet', 'wallet')
+      .innerJoin('wallet.customer', 'customer')
+      .select('COALESCE(SUM(credit.remainingAmount), 0)', 'total')
+      .where('credit.remainingAmount > 0')
+      .andWhere('credit.expiresAt > NOW()')
+      .andWhere('customer.accountDeletedAt IS NULL')
+      .getRawOne<{ total: string }>();
+
+    return toCents(result?.total) / 100;
   }
 
   //* ============================================================================================== */
   //*                                    Get Transaction History                                     */
   //* ============================================================================================== */
 
-  async getBalanceHistory(
-    customer: Customer,
-    //pagination?: { page?: number; limit?: number },
-    manager?: EntityManager,
-  ) {
-    const transactionRepo = this.getTransactionRepo(manager);
-    const wallet = await this.getOrCreateWallet(customer, manager);
+  //! oculta las filas de auditoría (EXPIRED) y los créditos ya vencidos (decisión de producto)
+  async getBalanceHistory(customer: Customer, manager?: EntityManager) {
+    const wallet = await this.findWallet(customer, manager);
+    if (!wallet) return { items: [] };
 
-    /* const queryBuilder = transactionRepo
-      .createQueryBuilder('transaction')
-      .where('transaction.walletId = :walletId', { walletId: wallet.id })
-      .leftJoinAndSelect('transaction.ticket', 'ticket')
-      .orderBy('transaction.createdAt', 'DESC'); */
-
-    const queryBuilder = transactionRepo
+    const items = await this.getTransactionRepo(manager)
       .createQueryBuilder('transaction')
       .where('transaction.walletId = :walletId', { walletId: wallet.id })
       .andWhere('transaction.type != :expiredType', {
@@ -499,20 +549,9 @@ export class WalletService {
         '(transaction.expiresAt IS NULL OR transaction.expiresAt > NOW())',
       )
       .leftJoinAndSelect('transaction.ticket', 'ticket')
-      .orderBy('transaction.createdAt', 'DESC');
+      .orderBy('transaction.createdAt', 'DESC')
+      .getMany();
 
-    /* if (pagination?.page && pagination?.limit) {
-      const skip = (pagination.page - 1) * pagination.limit;
-      queryBuilder.skip(skip).take(pagination.limit);
-    } */
-
-    const [items, total] = await queryBuilder.getManyAndCount();
-
-    return {
-      items,
-      //total,
-      /* page: pagination?.page || 1,
-      limit: pagination?.limit || 10, */
-    };
+    return { items };
   }
 }

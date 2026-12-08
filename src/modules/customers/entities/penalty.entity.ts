@@ -15,10 +15,14 @@ export class Penalty {
 
   @Column({ default: 0 })
   failedCount: number;
-  @Column({ type: 'timestamp', nullable: true })
+
+  //! timestamptz como el resto de las fechas (antes `timestamp` sin zona: dependía de la zona
+  //! horaria del servidor). Al cambiar el tipo, synchronize recrea la columna y los bloqueos
+  //! vigentes se pierden una vez: ver docs/backend/penalties-timestamptz.sql para conservarlos
+  @Column({ type: 'timestamptz', nullable: true })
   windowStartedAt: Date | null;
 
-  @Column({ type: 'timestamp', nullable: true })
+  @Column({ type: 'timestamptz', nullable: true })
   blockedUntil: Date | null;
 
   @UpdateDateColumn()

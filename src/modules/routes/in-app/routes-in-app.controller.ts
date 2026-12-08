@@ -1,11 +1,13 @@
+// Nest framework
 import { Get, Controller, UseGuards } from '@nestjs/common';
 import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
 
-import { Auth, Resource } from 'src/auth/decorators';
+// Tipos (interfaces + enums)
 import { ValidResourses } from 'src/common/enums';
 
+// Servicios / helpers
+import { Auth, Resource } from 'src/auth/decorators';
 import { CustomerOrGuestGuard } from '../../tickets/guards/customer-or-guest.guard';
-
 import { RoutesInAppService } from './routes-in-app.service';
 
 //!

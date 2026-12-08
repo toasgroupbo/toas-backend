@@ -1,11 +1,13 @@
 import {
   Entity,
   Column,
+  ManyToOne,
   OneToMany,
   CreateDateColumn,
   PrimaryGeneratedColumn,
 } from 'typeorm';
 
+import { User } from 'src/modules/users/entities/user.entity';
 import { Travel } from 'src/modules/travels/entities/travel.entity';
 import { BeneficiarySnapshot } from '../interfaces/beneficiary-snapshot.interface';
 
@@ -102,10 +104,20 @@ export class Transaction {
   @Column({ type: 'timestamptz', nullable: true })
   completedAt?: Date;
 
+  //! descarte manual (POST transactions/:id/discard): quién, cuándo y por qué
+  @Column({ type: 'timestamptz', nullable: true })
+  discardedAt?: Date | null;
+
+  @Column({ type: 'text', nullable: true })
+  discardReason?: string | null;
+
   //* ============================================================================================== */
   //*                                        Relations                                               */
   //* ============================================================================================== */
 
   @OneToMany(() => Travel, (travel) => travel.transaction)
   travels: Travel[];
+
+  @ManyToOne(() => User, { nullable: true })
+  discardedBy?: User | null;
 }

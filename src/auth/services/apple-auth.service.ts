@@ -50,7 +50,7 @@ export class AppleAuthService {
       signingKey = key.getPublicKey();
     } catch (err) {
       throw new UnauthorizedException(
-        `Could not fetch Apple public key for kid=${kid}: ${err.message}`,
+        `Could not fetch Apple public key for kid=${kid}: ${(err as Error).message}`,
       );
     }
 
@@ -69,7 +69,7 @@ export class AppleAuthService {
       return claims;
     } catch (err) {
       throw new UnauthorizedException(
-        `Apple token verification failed: ${err.message}`,
+        `Apple token verification failed: ${(err as Error).message}`,
       );
     }
   }

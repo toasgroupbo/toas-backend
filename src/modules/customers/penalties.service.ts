@@ -5,15 +5,19 @@ import { EntityManager, Repository } from 'typeorm';
 import { Penalty } from './entities/penalty.entity';
 import { Customer } from './entities/customer.entity';
 
-const MAX_FAILED = 4;
+import { SettingsService } from '../settings/settings.service';
+
+//! los intentos y los minutos de bloqueo se configuran en Settings (panel super admin).
+//! La ventana sigue fija
 const WINDOW_HOURS = 1;
-const BLOCK_MINUTES = 15;
 
 @Injectable()
 export class PenaltiesService {
   constructor(
     @InjectRepository(Penalty)
     private readonly penaltyRepository: Repository<Penalty>,
+
+    private readonly settingsService: SettingsService,
   ) {}
 
   //? ============================================================================================== */
@@ -26,7 +30,7 @@ export class PenaltiesService {
 
     if (penalty.blockedUntil && penalty.blockedUntil > now) {
       throw new ForbiddenException(
-        `Client penalized up to ${penalty.blockedUntil}`,
+        `Client penalized up to ${penalty.blockedUntil.toISOString()}`,
       );
     }
   }
@@ -59,8 +63,12 @@ export class PenaltiesService {
 
     // ¿Llega al límite?
 
-    if (penalty.failedCount >= MAX_FAILED) {
-      penalty.blockedUntil = this.addMinutes(now, BLOCK_MINUTES);
+    //! un cambio en Settings se aplica desde el próximo fallo; un bloqueo ya puesto no cambia
+    const { purchaseAttempts, purchaseLockMinutes } =
+      await this.settingsService.getAppParams(manager);
+
+    if (penalty.failedCount >= purchaseAttempts) {
+      penalty.blockedUntil = this.addMinutes(now, purchaseLockMinutes);
     }
 
     await repository.save(penalty);

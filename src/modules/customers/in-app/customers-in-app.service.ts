@@ -1,14 +1,19 @@
+// Nest framework
 import { Injectable, NotFoundException } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
+
+// Librerías externas
 import { Repository } from 'typeorm';
 
-import { handleDBExceptions } from 'src/common/helpers/handleDBExceptions';
-
+// DTOs
 import { UpdateCustomerDto } from '../dto';
 
-import { PassengersService } from '../passengers.service';
-
+// Entidades
 import { Customer } from '../entities/customer.entity';
+
+// Servicios / helpers
+import { handleDBExceptions } from 'src/common/helpers/handleDBExceptions';
+import { PassengersService } from '../passengers.service';
 
 @Injectable()
 export class CustomersInAppService {
@@ -66,16 +71,6 @@ export class CustomersInAppService {
       handleDBExceptions(error);
     }
   }
-  /* async update(customer: Customer, dto: UpdateCustomerDto) {
-    const customerEntity = await this.findOne(customer.id);
-
-    try {
-      Object.assign(customerEntity, dto);
-      return await this.customerRepository.save(customerEntity);
-    } catch (error) {
-      handleDBExceptions(error);
-    }
-  } */
 
   //? ============================================================================================== */
   //?                                 Get_Penalities                                                 */

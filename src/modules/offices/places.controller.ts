@@ -1,22 +1,24 @@
+// Nest framework
 import {
   Get,
   Post,
   Body,
   Param,
-  Delete,
+  Patch,
   Controller,
   ParseIntPipe,
-  Patch,
 } from '@nestjs/common';
 import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
 
-import { Auth, Resource } from 'src/auth/decorators';
+// Tipos (interfaces + enums)
 import { ValidPermissions, ValidResourses } from 'src/common/enums';
 
-import { CreatePlaceDto } from './dto';
+// DTOs
+import { CreatePlaceDto, UpdatePlaceDto } from './dto';
 
+// Servicios / helpers
+import { Auth, Resource } from 'src/auth/decorators';
 import { PlacesService } from './places.service';
-import { UpdatePlaceDto } from './dto/update-place.dto';
 
 //!
 @Resource(ValidResourses.PLACE)

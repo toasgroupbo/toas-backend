@@ -1,3 +1,4 @@
+// Nest framework
 import {
   Get,
   Post,
@@ -13,11 +14,17 @@ import {
 } from '@nestjs/common';
 import { ApiBearerAuth, ApiQuery, ApiTags } from '@nestjs/swagger';
 
-import { Auth, GetCompany, Resource } from 'src/auth/decorators';
+// Tipos (interfaces + enums)
 import { ValidPermissions, ValidResourses } from 'src/common/enums';
 
+// DTOs
 import { CreateOwnerDto, UpdateOwnerDto } from './dto';
 
+// Entidades
+import { User } from '../users/entities/user.entity';
+
+// Servicios / helpers
+import { Auth, GetCompany, GetUser, Resource } from 'src/auth/decorators';
 import { OwnersService } from './owners.service';
 
 //!
@@ -55,7 +62,8 @@ export class OwnersController {
   @Get()
   findAll(
     @GetCompany() companyId: number,
-    @Query('enabled', new DefaultValuePipe(true), ParseBoolPipe) enabled: boolean,
+    @Query('enabled', new DefaultValuePipe(true), ParseBoolPipe)
+    enabled: boolean,
   ) {
     return this.ownersService.findAll(companyId, enabled);
   }
@@ -89,8 +97,10 @@ export class OwnersController {
     @Param('id', ParseIntPipe) id: number,
     @Body() dto: UpdateOwnerDto,
     @GetCompany() companyId: number,
+    @GetUser() user: User,
   ) {
-    return this.ownersService.update(id, dto, companyId);
+    //! si cambia bankAccount, el service exige 2FA activo + currentPassword de quien edita
+    return this.ownersService.update(id, dto, companyId, user);
   }
 
   //? ============================================================================================== */

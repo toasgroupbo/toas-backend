@@ -19,8 +19,12 @@ export class GoogleStrategy extends PassportStrategy(Strategy, 'google') {
   validate(
     _accessToken: string,
     _refreshToken: string,
-    profile: any,
-    done: any,
+    profile: {
+      id: string;
+      email: string;
+      name: { givenName: string; familyName: string };
+    },
+    _done: unknown,
   ) {
     const { id, name, email } = profile;
 

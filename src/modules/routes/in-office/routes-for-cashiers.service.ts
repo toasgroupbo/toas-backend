@@ -1,7 +1,11 @@
-import { Injectable, NotFoundException } from '@nestjs/common';
+// Nest framework
+import { Injectable } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
+
+// Librerías externas
 import { Repository } from 'typeorm';
 
+// Entidades
 import { Route } from '../entities/route.entity';
 import { Office } from 'src/modules/offices/entities/office.entity';
 
@@ -16,6 +20,7 @@ export class RoutesForCashierService {
   //?                                       FindAll                                                  */
   //? ============================================================================================== */
 
+  //! rutas que salen de la oficina del cajero
   async findAll(office: Office) {
     return await this.routeRepository.find({
       where: {
@@ -26,9 +31,10 @@ export class RoutesForCashierService {
   }
 
   //? ============================================================================================== */
-  //?                                       FindAll                                                  */
+  //?                                   FindAllForOwner                                              */
   //? ============================================================================================== */
 
+  //! todas las rutas de la empresa (cualquier rol de caja). El cajero puede crear viajes en cualquiera
   async findAllForOwner(companyId: number) {
     return await this.routeRepository.find({
       where: {
@@ -36,21 +42,5 @@ export class RoutesForCashierService {
         officeOrigin: { company: { id: companyId } },
       },
     });
-  }
-
-  //? ============================================================================================== */
-  //?                                       FindAll                                                  */
-  //? ============================================================================================== */
-
-  async findOne(id: number) {
-    const Route = await this.routeRepository.findOne({
-      where: { id, enabled: true },
-      relations: {
-        officeOrigin: true,
-        officeDestination: true,
-      },
-    });
-    if (!Route) throw new NotFoundException('Route not found');
-    return Route;
   }
 }

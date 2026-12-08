@@ -1,12 +1,16 @@
+// Nest framework
 import { Injectable, NotFoundException } from '@nestjs/common';
-import { DataSource } from 'typeorm';
 
+// Librerías externas
+import { DataSource, SelectQueryBuilder } from 'typeorm';
+
+// Tipos (interfaces + enums)
 import { TravelStatus } from '../travels/enums';
-import { TicketType } from '../tickets/enums/ticket-type.enum';
-import { TicketStatus } from '../tickets/enums/ticket-status.enum';
 
+// DTOs
 import { DashboardTravelsFilter } from './dto/get-dashboard-travels.dto';
 
+// Entidades
 import { Bus } from '../buses/entities/bus.entity';
 import { User } from '../users/entities/user.entity';
 import { Route } from '../routes/entities/route.entity';
@@ -14,84 +18,21 @@ import { Owner } from '../owners/entities/owner.entity';
 import { Office } from '../offices/entities/office.entity';
 import { Travel } from '../travels/entities/travel.entity';
 import { Company } from '../companies/entities/company.entity';
-import { TravelSeat } from '../travels/entities/travel-seat.entity';
 import { CompanyOwner } from '../companies/entities/company-owners.entity';
+
+// Servicios / helpers
+import { boliviaDayRange } from 'src/common/helpers/bolivia-date';
+import {
+  getSeatStats,
+  EMPTY_SEAT_STATS,
+} from '../travels/helpers/travel-stats.helper';
+
+//! cantidad de viajes del listado del dashboard
+const DASHBOARD_TRAVELS_LIMIT = 20;
 
 @Injectable()
 export class DashboardsService {
   constructor(private readonly dataSource: DataSource) {}
-
-  //? ============================================================================================== */
-  //?                                      Helpers                                                   */
-  //? ============================================================================================== */
-
-  private getTodayRange() {
-    const today = new Date();
-    const start = new Date(today);
-    start.setHours(0, 0, 0, 0);
-    const end = new Date(today);
-    end.setHours(23, 59, 59, 999);
-    return { start, end };
-  }
-
-  private async getSeatsStatsByTravels(travelIds: number[]) {
-    if (!travelIds.length) return new Map<number, any>();
-
-    const travelSeatRepo = this.dataSource.getRepository(TravelSeat);
-
-    const raw = await travelSeatRepo
-      .createQueryBuilder('ts')
-      .leftJoin('ts.ticket', 't')
-      .select('ts.travelId', 'travelId')
-      .addSelect('COUNT(*)', 'totalSeats')
-      .addSelect(
-        `SUM(CASE WHEN t.id IS NOT NULL AND t.type = :app AND t.status = :sold THEN 1 ELSE 0 END)`,
-        'seatsApp',
-      )
-      .addSelect(
-        `SUM(CASE WHEN t.id IS NOT NULL AND t.type = :office AND t.status = :sold THEN 1 ELSE 0 END)`,
-        'seatsOffice',
-      )
-      .addSelect(
-        `SUM(CASE WHEN t.id IS NULL OR t.status IN (:cancelled, :cancelledForClose, :expired) THEN 1 ELSE 0 END)`,
-        'seatsAvailable',
-      )
-      .where('ts.travelId IN (:...ids)', { ids: travelIds })
-      .groupBy('ts.travelId')
-      .setParameters({
-        app: TicketType.IN_APP,
-        office: TicketType.IN_OFFICE,
-        sold: TicketStatus.SOLD,
-        cancelled: TicketStatus.CANCELLED,
-        cancelledForClose: TicketStatus.CANCELLED_FOR_CLOSE,
-        expired: TicketStatus.EXPIRED,
-      })
-      .getRawMany();
-
-    return new Map<number, any>(
-      raw.map((r) => [
-        Number(r.travelId),
-        {
-          totalSeats: Number(r.totalSeats),
-          seatsApp: Number(r.seatsApp),
-          seatsOffice: Number(r.seatsOffice),
-          seatsAvailable: Number(r.seatsAvailable),
-        },
-      ]),
-    );
-  }
-
-  private mapTravelStats(stats: any[]) {
-    return {
-      active: Number(
-        stats.find((s) => s.status === TravelStatus.ACTIVE)?.count || 0,
-      ),
-
-      cancelled: Number(
-        stats.find((s) => s.status === TravelStatus.CANCELLED)?.count || 0,
-      ),
-    };
-  }
 
   //? ============================================================================================== */
   //?                            Dashboard: General                                                  */
@@ -104,14 +45,6 @@ export class DashboardsService {
     const officeRepo = this.dataSource.getRepository(Office);
     const routeRepo = this.dataSource.getRepository(Route);
     const userRepo = this.dataSource.getRepository(User);
-    const travelRepo = this.dataSource.getRepository(Travel);
-
-    const { start, end } = this.getTodayRange();
-    const isClosedFilter = travelsFilter === DashboardTravelsFilter.CLOSED;
-
-    // =========================================================
-    // SUMMARY
-    // =========================================================
 
     const [
       companies,
@@ -120,45 +53,15 @@ export class DashboardsService {
       offices,
       routes,
       cashiers,
-
-      pendingDeposits,
-      totalPendingAmount,
-
-      activeCount,
-      travelStats,
-      closedTodayCount,
-
-      upcomingTravels,
+      deposits,
+      travelsToday,
+      latestTravels,
     ] = await Promise.all([
-      companyRepo.count({
-        where: {
-          enabled: true,
-        },
-      }),
-
-      ownerRepo.count({
-        where: {
-          enabled: true,
-        },
-      }),
-
-      busRepo.count({
-        where: {
-          enabled: true,
-        },
-      }),
-
-      officeRepo.count({
-        where: {
-          enabled: true,
-        },
-      }),
-
-      routeRepo.count({
-        where: {
-          enabled: true,
-        },
-      }),
+      companyRepo.count({ where: { enabled: true } }),
+      ownerRepo.count({ where: { enabled: true } }),
+      busRepo.count({ where: { enabled: true } }),
+      officeRepo.count({ where: { enabled: true } }),
+      routeRepo.count({ where: { enabled: true } }),
 
       userRepo
         .createQueryBuilder('user')
@@ -166,100 +69,10 @@ export class DashboardsService {
         .andWhere('user.enabled = true')
         .getCount(),
 
-      // DEPÓSITOS PENDIENTES
-      travelRepo.count({
-        where: {
-          enabled: true,
-          isPaid: false,
-          travel_status: TravelStatus.CLOSED,
-        },
-      }),
-
-      // MONTO TOTAL PENDIENTE
-      travelRepo
-        .createQueryBuilder('travel')
-        .select('COALESCE(SUM(travel.net_to_company), 0)', 'total')
-        .where('travel.enabled = true')
-        .andWhere('travel.isPaid = false')
-        .andWhere('travel.travel_status = :status', {
-          status: TravelStatus.CLOSED,
-        })
-        .getRawOne(),
-
-      // TOTAL VIAJES ACTIVOS (sin filtro de fecha)
-      travelRepo.count({
-        where: {
-          enabled: true,
-          travel_status: TravelStatus.ACTIVE,
-        },
-      }),
-
-      // ESTADÍSTICAS DE HOY (cancelados y cerrados)
-      travelRepo
-        .createQueryBuilder('travel')
-        .select('travel.travel_status', 'status')
-        .addSelect('COUNT(*)', 'count')
-        .where('travel.enabled = true')
-        .andWhere('travel.departure_time BETWEEN :start AND :end', {
-          start,
-          end,
-        })
-        .groupBy('travel.travel_status')
-        .getRawMany(),
-
-      // CERRADOS DE HOY (según el momento real de cierre, no la salida)
-      travelRepo
-        .createQueryBuilder('travel')
-        .where('travel.enabled = true')
-        .andWhere('travel.travel_status = :status', {
-          status: TravelStatus.CLOSED,
-        })
-        .andWhere('travel.closedAt BETWEEN :start AND :end', {
-          start,
-          end,
-        })
-        .getCount(),
-
-      // LISTADO DE VIAJES (activos: últimos creados / cerrados: últimos cerrados)
-      travelRepo
-        .createQueryBuilder('travel')
-        .leftJoinAndSelect('travel.company', 'company')
-        .leftJoinAndSelect('travel.bus', 'bus')
-        .leftJoinAndSelect('travel.route', 'route')
-        .leftJoinAndSelect('route.officeOrigin', 'origin')
-        .leftJoinAndSelect('route.officeDestination', 'destination')
-        .leftJoinAndSelect('origin.place', 'originPlace')
-        .leftJoinAndSelect('destination.place', 'destinationPlace')
-        .where('travel.enabled = true')
-        .andWhere('travel.travel_status = :status', {
-          status: isClosedFilter ? TravelStatus.CLOSED : TravelStatus.ACTIVE,
-        })
-        .orderBy(isClosedFilter ? 'travel.closedAt' : 'travel.id', 'DESC')
-        .take(20)
-        .getMany(),
+      this.getPendingDeposits(),
+      this.getTravelsToday(),
+      this.getLatestTravels(travelsFilter),
     ]);
-
-    const mappedStats = this.mapTravelStats(travelStats);
-
-    const travelIds = upcomingTravels.map((t) => t.id);
-    const seatsMap = await this.getSeatsStatsByTravels(travelIds);
-
-    const travels = upcomingTravels.map((travel) => {
-      const stats = seatsMap.get(travel.id) || {
-        totalSeats: 0,
-        seatsApp: 0,
-        seatsOffice: 0,
-        seatsAvailable: 0,
-      };
-      return {
-        ...travel,
-        totalBusSeats: stats.totalSeats,
-        seatsApp: stats.seatsApp,
-        seatsOffice: stats.seatsOffice,
-        seatsAvailable: stats.seatsAvailable,
-        totalSoldSeats: stats.seatsApp + stats.seatsOffice,
-      };
-    });
 
     return {
       summary: {
@@ -270,21 +83,9 @@ export class DashboardsService {
         routes,
         cashiers,
       },
-
-      travels_today: {
-        actives: activeCount,
-        canceled: mappedStats.cancelled,
-        closed: closedTodayCount,
-
-        total: activeCount + mappedStats.cancelled + closedTodayCount,
-      },
-
-      deposits: {
-        pendingDeposits,
-        amount_pending: Number(totalPendingAmount?.total || 0),
-      },
-
-      travels,
+      travels_today: travelsToday,
+      deposits,
+      travels: await this.withSeatStats(latestTravels),
     };
   }
 
@@ -296,31 +97,23 @@ export class DashboardsService {
     companyId: number,
     travelsFilter?: DashboardTravelsFilter,
   ) {
-    const companyRepo = this.dataSource.getRepository(Company);
     const busRepo = this.dataSource.getRepository(Bus);
     const officeRepo = this.dataSource.getRepository(Office);
     const routeRepo = this.dataSource.getRepository(Route);
     const userRepo = this.dataSource.getRepository(User);
-    const travelRepo = this.dataSource.getRepository(Travel);
     const ownerCompanyRepo = this.dataSource.getRepository(CompanyOwner);
 
     // =========================================================
     // VALIDAR EMPRESA
     // =========================================================
 
-    const company = await companyRepo.findOne({
-      where: {
-        id: companyId,
-        enabled: true,
-      },
+    const company = await this.dataSource.getRepository(Company).findOne({
+      where: { id: companyId, enabled: true },
     });
 
     if (!company) {
       throw new NotFoundException('Empresa no encontrada');
     }
-
-    const { start, end } = this.getTodayRange();
-    const isClosedFilter = travelsFilter === DashboardTravelsFilter.CLOSED;
 
     // =========================================================
     // CONTADORES
@@ -332,47 +125,22 @@ export class DashboardsService {
       offices,
       routes,
       cashiers,
-
-      pendingDeposits,
-      totalPendingAmount,
-
-      activeCount,
-      travelStats,
-      closedTodayCount,
-
-      upcomingTravels,
+      deposits,
+      travelsToday,
+      latestTravels,
     ] = await Promise.all([
-      // OWNERS
       ownerCompanyRepo.count({
-        where: {
-          enabled: true,
-          company: {
-            id: companyId,
-          },
-        },
+        where: { enabled: true, company: { id: companyId } },
       }),
 
-      // BUSES
       busRepo.count({
-        where: {
-          enabled: true,
-          company: {
-            id: companyId,
-          },
-        },
+        where: { enabled: true, company: { id: companyId } },
       }),
 
-      // OFFICES
       officeRepo.count({
-        where: {
-          enabled: true,
-          company: {
-            id: companyId,
-          },
-        },
+        where: { enabled: true, company: { id: companyId } },
       }),
 
-      // ROUTES
       routeRepo
         .createQueryBuilder('route')
         .leftJoin('route.officeOrigin', 'origin')
@@ -380,17 +148,11 @@ export class DashboardsService {
         .select('COUNT(DISTINCT route.id)', 'count')
         .where('route.enabled = true')
         .andWhere(
-          `
-          (
-            origin.companyId = :companyId
-            OR destination.companyId = :companyId
-          )
-          `,
+          '(origin.companyId = :companyId OR destination.companyId = :companyId)',
           { companyId },
         )
-        .getRawOne(),
+        .getRawOne<{ count: string }>(),
 
-      // CASHIERS
       userRepo
         .createQueryBuilder('user')
         .where('user.companyId = :companyId', { companyId })
@@ -398,118 +160,10 @@ export class DashboardsService {
         .andWhere('user.enabled = true')
         .getCount(),
 
-      // DEPÓSITOS PENDIENTES
-      travelRepo.count({
-        where: {
-          enabled: true,
-          company: {
-            id: companyId,
-          },
-          isPaid: false,
-          travel_status: TravelStatus.CLOSED,
-        },
-      }),
-
-      // TOTAL PENDIENTE
-      travelRepo
-        .createQueryBuilder('travel')
-        .select('COALESCE(SUM(travel.net_to_company), 0)', 'total')
-        .where('travel.enabled = true')
-        .andWhere('travel.companyId = :companyId', {
-          companyId,
-        })
-        .andWhere('travel.isPaid = false')
-        .andWhere('travel.travel_status = :status', {
-          status: TravelStatus.CLOSED,
-        })
-        .getRawOne(),
-
-      // TOTAL VIAJES ACTIVOS (sin filtro de fecha)
-      travelRepo.count({
-        where: {
-          enabled: true,
-          company: { id: companyId },
-          travel_status: TravelStatus.ACTIVE,
-        },
-      }),
-
-      // ESTADÍSTICAS DE HOY (cancelados y cerrados)
-      travelRepo
-        .createQueryBuilder('travel')
-        .select('travel.travel_status', 'status')
-        .addSelect('COUNT(*)', 'count')
-        .where('travel.enabled = true')
-        .andWhere('travel.companyId = :companyId', {
-          companyId,
-        })
-        .andWhere('travel.departure_time BETWEEN :start AND :end', {
-          start,
-          end,
-        })
-        .groupBy('travel.travel_status')
-        .getRawMany(),
-
-      // CERRADOS DE HOY (según el momento real de cierre, no la salida)
-      travelRepo
-        .createQueryBuilder('travel')
-        .where('travel.enabled = true')
-        .andWhere('travel.companyId = :companyId', {
-          companyId,
-        })
-        .andWhere('travel.travel_status = :status', {
-          status: TravelStatus.CLOSED,
-        })
-        .andWhere('travel.closedAt BETWEEN :start AND :end', {
-          start,
-          end,
-        })
-        .getCount(),
-
-      // LISTADO DE VIAJES (activos: últimos creados / cerrados: últimos cerrados)
-      travelRepo
-        .createQueryBuilder('travel')
-        .leftJoinAndSelect('travel.company', 'company')
-        .leftJoinAndSelect('travel.bus', 'bus')
-        .leftJoinAndSelect('bus.owner', 'owner')
-        .leftJoinAndSelect('travel.owner', 'travelOwner') //! dueño del viaje (no cambia si se vende el bus)
-        .leftJoinAndSelect('travel.route', 'route')
-        .leftJoinAndSelect('route.officeOrigin', 'origin')
-        .leftJoinAndSelect('route.officeDestination', 'destination')
-        .leftJoinAndSelect('origin.place', 'originPlace')
-        .leftJoinAndSelect('destination.place', 'destinationPlace')
-        .where('travel.enabled = true')
-        .andWhere('travel.companyId = :companyId', {
-          companyId,
-        })
-        .andWhere('travel.travel_status = :status', {
-          status: isClosedFilter ? TravelStatus.CLOSED : TravelStatus.ACTIVE,
-        })
-        .orderBy(isClosedFilter ? 'travel.closedAt' : 'travel.id', 'DESC')
-        .take(20)
-        .getMany(),
+      this.getPendingDeposits(companyId),
+      this.getTravelsToday(companyId),
+      this.getLatestTravels(travelsFilter, companyId),
     ]);
-
-    const mappedStats = this.mapTravelStats(travelStats);
-
-    const travelIds = upcomingTravels.map((t) => t.id);
-    const seatsMap = await this.getSeatsStatsByTravels(travelIds);
-
-    const travels = upcomingTravels.map((travel) => {
-      const stats = seatsMap.get(travel.id) || {
-        totalSeats: 0,
-        seatsApp: 0,
-        seatsOffice: 0,
-        seatsAvailable: 0,
-      };
-      return {
-        ...travel,
-        totalBusSeats: stats.totalSeats,
-        seatsApp: stats.seatsApp,
-        seatsOffice: stats.seatsOffice,
-        seatsAvailable: stats.seatsAvailable,
-        totalSoldSeats: stats.seatsApp + stats.seatsOffice,
-      };
-    });
 
     return {
       company: {
@@ -517,29 +171,151 @@ export class DashboardsService {
         name: company.name,
         logo: company.logo,
       },
-
       summary: {
         owners,
         buses,
         offices,
-        routes: Number(routes?.count || 0),
+        routes: Number(routes?.count ?? 0),
         cashiers,
       },
-
-      travels_today: {
-        actives: activeCount,
-        canceled: mappedStats.cancelled,
-        closed: closedTodayCount,
-
-        total: activeCount + mappedStats.cancelled + closedTodayCount,
-      },
-
-      deposits: {
-        pendingDeposits,
-        amount_pending: Number(totalPendingAmount?.total || 0),
-      },
-
-      travels,
+      travels_today: travelsToday,
+      deposits,
+      travels: await this.withSeatStats(latestTravels),
     };
+  }
+
+  //? ============================================================================================== */
+  //?                                      Helpers                                                   */
+  //? ============================================================================================== */
+
+  //! viajes habilitados, de una empresa o de todas
+  private travelsQuery(alias: string, companyId?: number) {
+    const qb = this.dataSource
+      .getRepository(Travel)
+      .createQueryBuilder(alias)
+      .where(`${alias}.enabled = true`);
+
+    if (companyId) {
+      qb.andWhere(`${alias}.companyId = :companyId`, { companyId });
+    }
+    return qb;
+  }
+
+  //* ============================================================================================== */
+
+  //! viajes cerrados sin pagar al dueño y el monto total pendiente
+  private async getPendingDeposits(companyId?: number) {
+    const pending = (qb: SelectQueryBuilder<Travel>) =>
+      qb
+        .andWhere('travel.isPaid = false')
+        .andWhere('travel.travel_status = :status', {
+          status: TravelStatus.CLOSED,
+        });
+
+    const [pendingDeposits, amount] = await Promise.all([
+      pending(this.travelsQuery('travel', companyId)).getCount(),
+      pending(this.travelsQuery('travel', companyId))
+        .select('COALESCE(SUM(travel.net_to_company), 0)', 'total')
+        .getRawOne<{ total: string }>(),
+    ]);
+
+    return {
+      pendingDeposits,
+      amount_pending: Number(amount?.total ?? 0),
+    };
+  }
+
+  //* ============================================================================================== */
+
+  //! "hoy" es el día de Bolivia (antes el del servidor, UTC: de 20:00 a 24:00 contaba el día siguiente).
+  //! actives = todos los activos, sin filtro de fecha; canceled = salida hoy; closed = cerrados hoy
+  private async getTravelsToday(companyId?: number) {
+    const { start, end } = boliviaDayRange();
+
+    const [actives, canceled, closed] = await Promise.all([
+      this.travelsQuery('travel', companyId)
+        .andWhere('travel.travel_status = :status', {
+          status: TravelStatus.ACTIVE,
+        })
+        .getCount(),
+
+      this.travelsQuery('travel', companyId)
+        .andWhere('travel.travel_status = :status', {
+          status: TravelStatus.CANCELLED,
+        })
+        .andWhere('travel.departure_time BETWEEN :start AND :end', {
+          start,
+          end,
+        })
+        .getCount(),
+
+      //! según el momento real de cierre, no la salida
+      this.travelsQuery('travel', companyId)
+        .andWhere('travel.travel_status = :status', {
+          status: TravelStatus.CLOSED,
+        })
+        .andWhere('travel.closedAt BETWEEN :start AND :end', { start, end })
+        .getCount(),
+    ]);
+
+    return { actives, canceled, closed, total: actives + canceled + closed };
+  }
+
+  //* ============================================================================================== */
+
+  //! activos: últimos creados / cerrados: últimos cerrados. El de empresa trae también los dueños
+  private getLatestTravels(
+    travelsFilter?: DashboardTravelsFilter,
+    companyId?: number,
+  ) {
+    const isClosedFilter = travelsFilter === DashboardTravelsFilter.CLOSED;
+
+    const qb = this.travelsQuery('travel', companyId)
+      .leftJoinAndSelect('travel.company', 'company')
+      .leftJoinAndSelect('travel.bus', 'bus')
+      .leftJoinAndSelect('travel.route', 'route')
+      .leftJoinAndSelect('route.officeOrigin', 'origin')
+      .leftJoinAndSelect('route.officeDestination', 'destination')
+      .leftJoinAndSelect('origin.place', 'originPlace')
+      .leftJoinAndSelect('destination.place', 'destinationPlace');
+
+    if (companyId) {
+      qb.leftJoinAndSelect('bus.owner', 'owner')
+        //! dueño del viaje (no cambia si se vende el bus)
+        .leftJoinAndSelect('travel.owner', 'travelOwner');
+    }
+
+    return qb
+      .andWhere('travel.travel_status = :status', {
+        status: isClosedFilter ? TravelStatus.CLOSED : TravelStatus.ACTIVE,
+      })
+      .orderBy(isClosedFilter ? 'travel.closedAt' : 'travel.id', 'DESC')
+      .take(DASHBOARD_TRAVELS_LIMIT)
+      .getMany();
+  }
+
+  //* ============================================================================================== */
+
+  //! mismo cálculo que los listados de travels (antes una copia propia que contaba pasillos y espacios
+  //! vacíos como asientos). seatsOffice = vendidos en oficina por QR + efectivo
+  private async withSeatStats(travels: Travel[]) {
+    const statsMap = await getSeatStats(
+      this.dataSource.manager,
+      travels.map((t) => t.id),
+    );
+
+    return travels.map((travel) => {
+      const stats = statsMap.get(travel.id) ?? EMPTY_SEAT_STATS;
+      const seatsOffice = stats.seatsQr + stats.seatsCash;
+
+      return {
+        ...travel,
+        totalBusSeats: stats.totalSeats,
+        seatsApp: stats.seatsApp,
+        seatsOffice,
+        seatsAvailable: stats.seatsAvailable,
+        totalSoldSeats: stats.seatsApp + seatsOffice,
+      };
+    });
   }
 }

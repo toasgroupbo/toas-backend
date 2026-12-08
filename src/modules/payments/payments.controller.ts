@@ -1,16 +1,27 @@
-import { Controller, Post, Body, UseGuards } from '@nestjs/common';
-import { ApiBearerAuth } from '@nestjs/swagger';
+// Nest framework
+import { Body, Post, Logger, UseGuards, Controller } from '@nestjs/common';
+import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
+
+// Librerías externas
 import { randomUUID } from 'crypto';
 
-import { Auth, Resource } from 'src/auth/decorators';
+// Tipos (interfaces + enums)
 import { ValidPermissions, ValidResourses } from 'src/common/enums';
-import { BasicAuthGuard } from './guards/basic-auth.guard';
-
-import { VerifyQrDto, VerifyQrRechargeDto } from './dto/verify-qr.dto';
-import { GenerateQrDto } from './dto/generate-qr.dto';
-import { GenerateWalletForRechargeDto } from './dto/recharge-qr.dto';
 import { QrCallbackResponse } from './interfaces/qr-callback-response.interface';
 
+// DTOs
+import { GenerateQrDto } from './dto/generate-qr.dto';
+import { GenerateWalletForRechargeDto } from './dto/recharge-qr.dto';
+import { VerifyQrDto, VerifyQrRechargeDto } from './dto/verify-qr.dto';
+
+// Servicios / helpers
+import {
+  Auth,
+  Resource,
+  GetPrincipal,
+  type Principal,
+} from 'src/auth/decorators';
+import { BasicAuthGuard } from './guards/basic-auth.guard';
 import { PaymentsService } from './payments.service';
 
 //!
@@ -18,20 +29,24 @@ import { PaymentsService } from './payments.service';
 @ApiBearerAuth('access-token')
 //!
 
+@ApiTags('Payments')
 @Controller('payments')
 export class PaymentsController {
+  private readonly logger = new Logger(PaymentsController.name);
+
   constructor(private readonly paymentsService: PaymentsService) {}
 
   //? ============================================================================================== */
   //?                                   Generate_QR                                                  */
   //? ============================================================================================== */
 
+  //! lo usan la app (tickets propios) y el cajero (tickets de oficina de su empresa)
   //!
   @Auth()
   //!
   @Post('generate')
-  generateQr(@Body() dto: GenerateQrDto) {
-    return this.paymentsService.generateQr(dto);
+  generateQr(@Body() dto: GenerateQrDto, @GetPrincipal() principal: Principal) {
+    return this.paymentsService.generateQr(dto, principal);
   }
 
   //? ============================================================================================== */
@@ -54,8 +69,8 @@ export class PaymentsController {
   @Auth()
   //!
   @Post('verify-qr')
-  verifyQr(@Body() dto: VerifyQrDto) {
-    return this.paymentsService.verifyQr(dto.ticketId);
+  verifyQr(@Body() dto: VerifyQrDto, @GetPrincipal() principal: Principal) {
+    return this.paymentsService.verifyQr(dto.ticketId, principal);
   }
 
   //!
@@ -70,23 +85,27 @@ export class PaymentsController {
   //?                                      CallBack                                                  */
   //? ============================================================================================== */
 
+  //! lo llama el BCP (Basic Auth, sin JWT). Siempre responde 200 con el State que espera el banco:
+  //! '000' = procesado, '999' = error (el banco puede reintentar)
   @Post('qr/callback')
   @UseGuards(BasicAuthGuard)
   async receiveQrCallback(@Body() response: QrCallbackResponse) {
     try {
-      //console.log(response);
-
       await this.paymentsService.callback(response);
-      const id = response.Id;
 
       return {
         State: '000',
         Mensaje: 'COMPLETADO',
         Data: {
-          id: id,
+          id: response.Id,
         },
       };
     } catch (error) {
+      this.logger.error(
+        `QR callback failed for CorrelationId ${response?.CorrelationId}`,
+        error instanceof Error ? error.stack : String(error),
+      );
+
       return {
         State: '999',
         Mensaje: 'ERROR',

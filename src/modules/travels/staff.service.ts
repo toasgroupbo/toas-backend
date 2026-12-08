@@ -26,25 +26,32 @@ export class StaffService {
     const repository = manager.getRepository(Staff);
 
     try {
-      //! Buscar staff por CI
+      //! Buscar staff por CI. El staff es uno solo por CI para todas las empresas (a propósito:
+      //! una persona = un CI); el último que lo edita corrige el nombre y los viajes guardan su foto
       let staff = await repository.findOne({
         where: { ci: dto.ci },
       });
 
-      //! Si existe, actualizar nombre si es diferente
-      if (staff && staff.name !== dto.name) {
-        staff.name = dto.name;
-        if (dto.phone) staff.phone = dto.phone;
-        await repository.save(staff);
+      //! Si no existe, crearlo con INSERT ... ON CONFLICT DO NOTHING (ci es unique): si dos viajes
+      //! se crean a la vez con el mismo chofer nuevo, el segundo ya no falla con 409
+      if (!staff) {
+        await repository
+          .createQueryBuilder()
+          .insert()
+          .into(Staff)
+          .values({ name: dto.name, ci: dto.ci, phone: dto.phone })
+          .orIgnore()
+          .execute();
+
+        staff = await repository.findOneOrFail({ where: { ci: dto.ci } });
       }
 
-      //! Si no existe, crear nuevo staff
-      if (!staff) {
-        staff = repository.create({
-          name: dto.name,
-          ci: dto.ci,
-          phone: dto.phone,
-        });
+      //! actualizar nombre y teléfono si cambiaron. Antes el teléfono nuevo se ignoraba cuando
+      //! el nombre era el mismo
+      const phoneChanged = !!dto.phone && dto.phone !== staff.phone;
+      if (staff.name !== dto.name || phoneChanged) {
+        staff.name = dto.name;
+        if (dto.phone) staff.phone = dto.phone;
         await repository.save(staff);
       }
 

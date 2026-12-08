@@ -1,7 +1,6 @@
 import {
   Column,
   Entity,
-  OneToOne,
   ManyToOne,
   OneToMany,
   BeforeInsert,

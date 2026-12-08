@@ -1,4 +1,6 @@
+// Nest framework
 import {
+  Logger,
   Injectable,
   NotFoundException,
   BadRequestException,
@@ -6,15 +8,24 @@ import {
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { JwtService } from '@nestjs/jwt';
+
+// Librerías externas
 import { Repository } from 'typeorm';
 import * as bcrypt from 'bcrypt';
 import * as crypto from 'crypto';
 import * as QRCode from 'qrcode';
 import { authenticator } from 'otplib';
+import { OAuth2Client, TokenPayload } from 'google-auth-library';
 
-import { OAuth2Client } from 'google-auth-library';
-
+// Tipos (interfaces + enums)
+import { AuthProviders } from './enums';
+import { LoginType } from '../common/enums/login-type.enum';
 import { IJwtPayload } from './interfaces/jwt-payload.interface';
+
+// Constantes
+import { envs } from 'src/config/environments/environments';
+
+// DTOs
 import {
   AppleLoginDto,
   ForgotPasswordDto,
@@ -25,21 +36,29 @@ import {
   VerifyTwoFactorLoginDto,
 } from './dto';
 
-import { envs } from 'src/config/environments/environments';
-
-import { AuthProviders } from './enums';
-import { LoginType } from '../common/enums/login-type.enum';
-
-import { UsersService } from '../modules/users/users.service';
-import { AppleAuthService } from './services/apple-auth.service';
-import { MailService } from 'src/mail/mail.service';
-
+// Entidades
 import { User } from 'src/modules/users/entities/user.entity';
 import { Customer } from '../modules/customers/entities/customer.entity';
+
+// Servicios / helpers
+import { MailService } from 'src/mail/mail.service';
+import { AppleAuthService } from './services/apple-auth.service';
+import { UsersService } from '../modules/users/users.service';
 
 const PASSWORD_RESET_EXPIRES_MINUTES = 30;
 const FORGOT_PASSWORD_MESSAGE =
   'If that email exists, a reset link has been sent';
+
+//! mismo mensaje y status exista o no el email: antes un email inexistente respondía 404 y
+//! una contraseña mala 401, así se podía averiguar qué emails estaban registrados
+const INVALID_CREDENTIALS = 'Invalid credentials';
+
+//! hash bcrypt de relleno: si el email no existe igual se hace un compare, para que la
+//! respuesta tarde lo mismo y el tiempo no revele si el email está registrado
+const DUMMY_PASSWORD_HASH: string = bcrypt.hashSync(
+  crypto.randomBytes(16).toString('hex'),
+  10,
+);
 
 //! TOTP compatible con Google Authenticator (SHA-1, 6 dígitos, 30 s).
 //! window: 1 tolera ±30 s de desfase del reloj del celular (por defecto otplib v12 usa 0)
@@ -52,6 +71,8 @@ const GUEST_TOKEN_EXPIRES_IN = '30d';
 
 @Injectable()
 export class AuthService {
+  private readonly logger = new Logger(AuthService.name);
+
   constructor(
     @InjectRepository(Customer)
     private customerRepository: Repository<Customer>,
@@ -100,15 +121,21 @@ export class AuthService {
   async loginUser(loginUserDto: LoginUserDto) {
     const { email, password } = loginUserDto;
 
-    const user = await this.userService.findOneByEmail(email);
+    //! findOneByEmail lanza 404 si no existe (o está deshabilitado): acá se convierte en el mismo 401
+    const user = await this.userService
+      .findOneByEmail(email)
+      .catch((error: unknown) => {
+        if (error instanceof NotFoundException) return null;
+        throw error;
+      });
 
-    if (!user) {
-      throw new UnauthorizedException('User not found');
-    }
+    const isPasswordValid = await bcrypt.compare(
+      password,
+      user?.password ?? DUMMY_PASSWORD_HASH,
+    );
 
-    const isPasswordValid = await bcrypt.compare(password, user.password);
-    if (!isPasswordValid) {
-      throw new UnauthorizedException('Invalid credentials');
+    if (!user || !isPasswordValid) {
+      throw new UnauthorizedException(INVALID_CREDENTIALS);
     }
 
     const { password: _, ...entityWithoutPassword } = user;
@@ -123,9 +150,6 @@ export class AuthService {
       return { twoFactorRequired: true, tempToken };
     }
 
-    //!
-
-    // Generar nuevo token
     const token = this.generateJwt({
       id: entityWithoutPassword.id,
       type: LoginType.user,
@@ -141,16 +165,6 @@ export class AuthService {
       user: entityWithoutPassword,
       token,
     };
-
-    //!
-
-    /* return {
-      user: entityWithoutPassword,
-      token: this.generateJwt({
-        id: entityWithoutPassword.id,
-        type: LoginType.user,
-      }),
-    }; */
   }
 
   //? ============================================================================================== */
@@ -328,10 +342,10 @@ export class AuthService {
         resetLink,
         expiresInMinutes: PASSWORD_RESET_EXPIRES_MINUTES,
       })
-      .catch((error) =>
-        console.error(
-          `[FORGOT_PASSWORD] Error sending reset email to user ${user.id}`,
-          error,
+      .catch((error: unknown) =>
+        this.logger.error(
+          `Error sending reset email to user ${user.id}`,
+          error instanceof Error ? error.stack : String(error),
         ),
       );
 
@@ -411,138 +425,28 @@ export class AuthService {
   //?                                   Google_Verify                                                */
   //? ============================================================================================== */
 
-  /*   async googleVerify(idToken: string) {
-    if (!idToken) {
-      throw new BadRequestException('Missing idToken');
-    }
-
-    const ticket = await this.googleClient.verifyIdToken({
-      idToken,
-      audience: envs.GOOGLE_ID_OAUTH,
-    });
-
-    const payload = ticket.getPayload();
-
-    if (!payload) {
-      throw new UnauthorizedException('Invalid Google token');
-    }
-
-    const {
-      sub,
-      email,
-      email_verified,
-      name,
-      given_name,
-      family_name,
-      picture,
-    } = payload;
-
-    if (!email_verified) {
-      throw new UnauthorizedException('Google email not verified');
-    }
-
-    if (!email) {
-      throw new UnauthorizedException('Email not Found');
-    }
-
-    // 1. Buscar primero por Google ID
-    let customer = await this.customerRepository.findOne({
-      where: { idProvider: sub, provider: AuthProviders.GOOGLE },
-    });
-
-    // 2. Si no existe por Google ID, buscar por email
-    if (!customer) {
-      customer = await this.findCustomerByEmail(email);
-
-      // Si existe por email (de Apple u otro), vincular cuenta Google
-      if (customer) {
-        customer.idProvider = sub;
-        customer.provider = AuthProviders.GOOGLE;
-
-        if (!customer.is_verified) {
-          customer.is_verified = true;
-        }
-
-        // Actualizar nombre si es necesario
-        if (!customer.name && name) {
-          customer.name = name;
-        }
-
-        customer = await this.customerRepository.save(customer);
-      }
-    }
-
-    // 3. Crear nuevo cliente si no existe
-    if (!customer) {
-      customer = await this.customerRepository.save(
-        this.customerRepository.create({
-          email,
-          name:
-            name ||
-            `${given_name || ''} ${family_name || ''}`.trim() ||
-            `Google User ${sub.slice(0, 6)}`,
-          provider: AuthProviders.GOOGLE,
-          idProvider: sub,
-          is_verified: true,
-        }),
-      );
-    }
-
-    // 4. Actualizar datos faltantes si Google los envía
-    let shouldUpdate = false;
-
-    if (!customer.name && name) {
-      customer.name = name;
-      shouldUpdate = true;
-    }
-
-    if (shouldUpdate) {
-      customer = await this.customerRepository.save(customer);
-    }
-
-    // Generar token
-    const token = this.generateJwt({
-      id: customer.id,
-      type: LoginType.customer,
-    });
-
-    // Invalidar sesión anterior guardando el nuevo token
-    await this.customerRepository.update(
-      { id: customer.id },
-      { sessionToken: token },
-    );
-
-    return {
-      token,
-      user: customer,
-    };
-  } */
-
   async googleVerify(idToken: string) {
     if (!idToken) {
       throw new BadRequestException('Missing idToken');
     }
 
-    const ticket = await this.googleClient.verifyIdToken({
-      idToken,
-      audience: envs.GOOGLE_ID_OAUTH,
-    });
-
-    const payload = ticket.getPayload();
+    //! un token inválido o vencido respondía 500 (la librería lanza un Error común)
+    let payload: TokenPayload | undefined;
+    try {
+      const ticket = await this.googleClient.verifyIdToken({
+        idToken,
+        audience: envs.GOOGLE_ID_OAUTH,
+      });
+      payload = ticket.getPayload();
+    } catch {
+      throw new UnauthorizedException('Invalid Google token');
+    }
 
     if (!payload) {
       throw new UnauthorizedException('Invalid Google token');
     }
 
-    const {
-      sub,
-      email,
-      email_verified,
-      name,
-      given_name,
-      family_name,
-      picture,
-    } = payload;
+    const { sub, email, email_verified, name } = payload;
 
     if (!email_verified) {
       throw new UnauthorizedException('Google email not verified');
@@ -566,8 +470,6 @@ export class AuthService {
       );
     }
 
-    //!
-
     // Generar token
     const token = this.generateJwt({
       id: customer.id,
@@ -584,8 +486,6 @@ export class AuthService {
       token,
       user: customer,
     };
-
-    //!
   }
 
   //? ============================================================================================== */
@@ -647,7 +547,9 @@ export class AuthService {
     if (!customer) {
       customer = await this.customerRepository.save(
         this.customerRepository.create({
-          email: email || '',
+          //! null y no '': el email es unique y con '' el segundo usuario de Apple sin email
+          //! chocaba con el primero (error 500)
+          email: email || null,
           name: fullName ?? `Apple User ${sub.slice(0, 6)}`,
           provider: AuthProviders.APPLE,
           idProvider: sub,
@@ -697,109 +599,31 @@ export class AuthService {
     };
   }
 
-  /*   async appleVerify(dto: AppleLoginDto) {
-    const { identityToken, fullName } = dto;
-
-    if (!identityToken) {
-      throw new BadRequestException('Missing identityToken');
-    }
-
-    // --------------------------------------------------
-    // 1. Verificar token Apple
-    // --------------------------------------------------
-    const claims =
-      await this.appleAuthService.verifyIdentityToken(identityToken);
-
-    const { sub, email } = claims;
-
-    if (!sub) {
-      throw new UnauthorizedException('Invalid Apple token');
-    }
-
-    // --------------------------------------------------
-    // 2. Buscar cliente existente por Apple ID
-    // --------------------------------------------------
-    let customer = await this.customerRepository.findOne({
-      where: { idProvider: sub },
-    });
-
-    // --------------------------------------------------
-    // 3. Crear cliente si no existe
-    // --------------------------------------------------
-    if (!customer) {
-      customer = await this.customerRepository.save(
-        this.customerRepository.create({
-          email: email || '',
-          name: fullName ?? `Apple User ${sub.slice(0, 6)}`,
-          provider: AuthProviders.APPLE,
-          idProvider: sub,
-          is_verified: true,
-        }),
-      );
-    }
-
-    // --------------------------------------------------
-    // 4. Completar datos faltantes si Apple los envía
-    // --------------------------------------------------
-    let shouldUpdate = false;
-
-    if (!customer.email && email) {
-      customer.email = email;
-      shouldUpdate = true;
-    }
-
-    if (!customer.name && fullName) {
-      customer.name = fullName;
-      shouldUpdate = true;
-    }
-
-    if (shouldUpdate) {
-      customer = await this.customerRepository.save(customer);
-    }
-
-    // --------------------------------------------------
-    // 5. Generar JWT propio
-    // --------------------------------------------------
-    const token = this.generateJwt({
-      id: customer.id,
-      type: LoginType.customer,
-    });
-
-    // --------------------------------------------------
-    // 6. Invalidar sesión previa
-    // --------------------------------------------------
-    await this.customerRepository.update(
-      { id: customer.id },
-      { sessionToken: token },
-    );
-
-    return {
-      token,
-      user: customer,
-    };
-  } */
-
   //? ============================================================================================== */
   //?                                  Login_Customer                                                */
   //? ============================================================================================== */
 
+  //! PENDIENTE (pedido del usuario 2026-11-26): login y registro con contraseña son solo para las
+  //! pruebas de Android. Comentar los dos endpoints cuando terminen (el registro permite crear una
+  //! cuenta verificada con un email ajeno)
   async loginCustomer(dto: LoginCustomerDto) {
     const { email, password } = dto;
 
-    const customer = await this.customerRepository.findOneBy({
-      email,
-    });
-    if (!customer) {
-      throw new NotFoundException('Customer not found');
-    }
+    //! password tiene select: false: se pide explícitamente solo acá
+    const customer = await this.customerRepository
+      .createQueryBuilder('customer')
+      .addSelect('customer.password')
+      .where('customer.email = :email', { email })
+      .getOne();
 
-    if (!customer.password) {
-      throw new NotFoundException('Customer Without Password');
-    }
+    //! mismo 401 si no existe, si no tiene contraseña o si es incorrecta (antes 404 en los dos primeros)
+    const isPasswordValid = await bcrypt.compare(
+      password,
+      customer?.password ?? DUMMY_PASSWORD_HASH,
+    );
 
-    const isPasswordValid = await bcrypt.compare(password, customer.password);
-    if (!isPasswordValid) {
-      throw new UnauthorizedException('Invalid credentials');
+    if (!customer?.password || !isPasswordValid) {
+      throw new UnauthorizedException(INVALID_CREDENTIALS);
     }
 
     const { password: _, ...entityWithoutPassword } = customer;
@@ -820,21 +644,13 @@ export class AuthService {
       customer: entityWithoutPassword,
       token,
     };
-
-    /* return {
-      customer: entityWithoutPassword,
-      token: this.generateJwt({
-        id: entityWithoutPassword.id,
-        type: LoginType.customer,
-      }),
-    }; */
   }
 
   //? ============================================================================================== */
   //?                          Register_Customer_With_Password                                        */
   //? ============================================================================================== */
 
-  //! endpoint temporal solo para pruebas de Android, luego se comenta
+  //! endpoint temporal solo para pruebas de Android, luego se comenta (ver PENDIENTE en loginCustomer)
   async registerCustomerWithPassword(dto: RegisterCustomerDto) {
     const { email, password, name, ci } = dto;
 
@@ -898,11 +714,7 @@ export class AuthService {
   //* ============================================================================================== */
 
   private async findCustomerByEmail(email: string) {
-    const customer = await this.customerRepository.findOneBy({ email });
-    if (!customer) {
-      return null;
-    }
-    return customer;
+    return this.customerRepository.findOneBy({ email });
   }
 
   //* ============================================================================================== */

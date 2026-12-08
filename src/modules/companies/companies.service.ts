@@ -1,25 +1,53 @@
-import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
+// Nest framework
+import {
+  Injectable,
+  NotFoundException,
+  BadRequestException,
+} from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { DataSource, In, Repository } from 'typeorm';
 
-import { handleDBExceptions } from 'src/common/helpers/handleDBExceptions';
+// Librerías externas
+import { In, Not, MoreThan, DataSource, Repository } from 'typeorm';
 
+// Tipos (interfaces + enums)
 import { TravelStatus } from '../travels/enums';
 import { StaticRoles } from 'src/auth/enums/roles.enum';
 
+// DTOs
 import { CreateCompanyDto, UpdateCompanyDto } from './dto';
 import { ReportPaginationDto } from './pagination/report-pagination.dto';
 
-import { RolesService } from '../roles/roles.service';
-
+// Entidades
 import { Bus } from '../buses/entities/bus.entity';
 import { Company } from './entities/company.entity';
+import { User } from '../users/entities/user.entity';
 import { Route } from '../routes/entities/route.entity';
 import { Travel } from '../travels/entities/travel.entity';
 import { Office } from '../offices/entities/office.entity';
 import { BusType } from '../buses/entities/bus-type.entity';
 import { CompanyOwner } from './entities/company-owners.entity';
-import { User } from '../users/entities/user.entity';
+import { BankAccount } from '../bank-accounts/entities/bank-account.entity';
+
+// Servicios / helpers
+import { handleDBExceptions } from 'src/common/helpers/handleDBExceptions';
+import { RolesService } from '../roles/roles.service';
+import { assertCompleteBankAccount } from '../bank-accounts/helpers/assert-complete-bank-account';
+import { boliviaDayRange } from 'src/common/helpers/bolivia-date';
+
+//! fila del reporte de ventas: Postgres devuelve SUM de decimal/int como texto
+export interface SalesReportRow {
+  companyId: number;
+  companyName: string;
+  total: string;
+  totalCommission: string;
+  netToCompany: string;
+  ticketsOfficeCount: string;
+  cashAmount: string;
+  qrAmount: string;
+  ticketsAppCount: string;
+  appAmount: string;
+  ticketsCount: string;
+}
 
 @Injectable()
 export class CompanyService {
@@ -29,7 +57,7 @@ export class CompanyService {
 
     private readonly rolService: RolesService,
 
-    private dataSource: DataSource,
+    private readonly dataSource: DataSource,
   ) {}
 
   //? ============================================================================================== */
@@ -54,7 +82,14 @@ export class CompanyService {
         bankAccount,
       });
 
-      return await this.companyRepository.save(newCompany);
+      const company = await this.companyRepository.save(newCompany);
+
+      //! el admin se crea por cascade y save() lo devuelve con el hash de la contraseña: nunca
+      //! devolverlo (antes salía en la respuesta)
+      return {
+        ...company,
+        users: company.users.map(({ password: _, ...user }) => user),
+      };
     } catch (error) {
       handleDBExceptions(error);
     }
@@ -82,41 +117,7 @@ export class CompanyService {
   //? ============================================================================================== */
 
   async salesReport(pagination: ReportPaginationDto) {
-    let { startDate, endDate } = pagination;
-
-    let start: Date;
-    let end: Date;
-
-    // --------------------------------
-    // NORMALIZAR FECHAS
-    // --------------------------------
-
-    if (startDate && endDate) {
-      // rango completo
-      start = new Date(`${startDate}T00:00:00-04:00`);
-      end = new Date(`${endDate}T23:59:59.999-04:00`);
-    } else if (startDate && !endDate) {
-      // solo un día
-      start = new Date(`${startDate}T00:00:00-04:00`);
-      end = new Date(`${startDate}T23:59:59.999-04:00`);
-    } else if (!startDate && endDate) {
-      // hasta cierta fecha
-      start = new Date('1970-01-01T00:00:00-04:00');
-      end = new Date(`${endDate}T23:59:59.999-04:00`);
-    } else {
-      // default: hoy
-      const now = new Date();
-
-      start = new Date(now);
-      start.setHours(0, 0, 0, 0);
-
-      end = new Date(now);
-      end.setHours(23, 59, 59, 999);
-    }
-
-    // --------------------------------
-    // QUERY
-    // --------------------------------
+    const { start, end } = this.reportRange(pagination);
 
     const result = await this.companyRepository
       .createQueryBuilder('company')
@@ -130,10 +131,7 @@ export class CompanyService {
       .leftJoin(
         'company.travels',
         'travel',
-        `
-      travel.travel_status = :status
-      AND travel.closedAt BETWEEN :start AND :end
-    `,
+        'travel.travel_status = :status AND travel.closedAt BETWEEN :start AND :end',
         {
           status: TravelStatus.CLOSED,
           start,
@@ -171,9 +169,31 @@ export class CompanyService {
       // ordenar por más ventas
       .orderBy('total', 'DESC')
 
-      .getRawMany();
+      .getRawMany<SalesReportRow>();
 
     return result;
+  }
+
+  //* ============================================================================================== */
+
+  //! días completos en hora de Bolivia, como el resto de los filtros. Sin fechas = hoy en Bolivia
+  //! (antes "hoy" se calculaba con la hora del servidor, UTC: de 20:00 a 24:00 mostraba el día siguiente)
+  private reportRange({ startDate, endDate }: ReportPaginationDto) {
+    if (startDate) {
+      return {
+        start: boliviaDayRange(startDate).start,
+        end: boliviaDayRange(endDate ?? startDate).end,
+      };
+    }
+
+    if (endDate) {
+      return {
+        start: boliviaDayRange('1970-01-01').start,
+        end: boliviaDayRange(endDate).end,
+      };
+    }
+
+    return boliviaDayRange();
   }
 
   //? ============================================================================================== */
@@ -205,13 +225,21 @@ export class CompanyService {
 
     if (!company) throw new NotFoundException('Company not found');
 
-    try {
-      const { bankAccount, ...rest } = dto;
+    const { bankAccount, ...rest } = dto;
 
+    //! sin cuenta todavía: se crea, y entonces tiene que venir completa. Antes daba 500
+    //! (Object.assign sobre una cuenta que no existía)
+    if (bankAccount && !company.bankAccount) {
+      await assertCompleteBankAccount(bankAccount, 'company');
+    }
+
+    try {
       Object.assign(company, rest);
 
       if (bankAccount) {
-        Object.assign(company.bankAccount, bankAccount);
+        company.bankAccount = company.bankAccount
+          ? Object.assign(company.bankAccount, bankAccount)
+          : this.companyRepository.manager.create(BankAccount, bankAccount);
       }
 
       return await this.companyRepository.save(company);
@@ -224,39 +252,12 @@ export class CompanyService {
   //?                                        Delete                                                  */
   //? ============================================================================================== */
 
+  //! deshabilita la empresa con sus oficinas, rutas, cajeros, buses y tipos de bus. Antes cargaba
+  //! todos los buses con todos sus viajes y los dueños con sus usuarios, y lo devolvía todo
   async remove(id: number) {
     const company = await this.companyRepository.findOne({
       where: { id, enabled: true },
-      relations: {
-        bankAccount: true,
-        users: true,
-
-        offices: {
-          cashiers: true,
-          origenRoutes: true,
-          destinationRoutes: true,
-        },
-
-        buses: {
-          busType: true,
-          travels: true,
-          owner: {
-            companyOwner: {
-              company: true,
-            },
-            users: true,
-          },
-        },
-
-        companyOwner: {
-          owner: {
-            users: true,
-            companyOwner: {
-              company: true,
-            },
-          },
-        },
-      },
+      relations: { companyOwner: { owner: true } },
     });
 
     if (!company) {
@@ -273,196 +274,116 @@ export class CompanyService {
       );
     }
 
-    await this.dataSource.transaction(async (manager) => {
-      //! Obtener routeIds
-      const routeIds = company.offices.flatMap((office) => [
-        ...(office.origenRoutes?.map((r) => r.id) || []),
-        ...(office.destinationRoutes?.map((r) => r.id) || []),
-      ]);
+    //! mismo criterio que borrar un bus. Antes los viajes abiertos quedaban activos (la app seguía
+    //! vendiendo) y nadie podía cerrarlos porque los cajeros quedaban deshabilitados
+    const hasOpenTravels = await this.dataSource.manager.exists(Travel, {
+      where: [
+        {
+          company: { id: company.id },
+          enabled: true,
+          travel_status: Not(
+            In([
+              TravelStatus.CLOSED,
+              TravelStatus.REJECTED,
+              TravelStatus.CANCELLED,
+            ]),
+          ),
+        },
+        //! cerrado no significa que llegó: el bus sigue en ruta hasta su arrival_time
+        {
+          company: { id: company.id },
+          enabled: true,
+          travel_status: TravelStatus.CLOSED,
+          arrival_time: MoreThan(new Date()),
+        },
+      ],
+    });
 
-      const uniqueRouteIds = [...new Set(routeIds)];
+    if (hasOpenTravels) {
+      throw new BadRequestException(
+        'The company has open travels or buses on the road: close or cancel them first',
+      );
+    }
+
+    await this.dataSource.transaction(async (manager) => {
+      const offices = await manager.find(Office, {
+        where: { company: { id: company.id } },
+        relations: { origenRoutes: true, destinationRoutes: true },
+      });
 
       //! Deshabilitar routes
-      if (uniqueRouteIds.length) {
-        await manager.update(
-          Route,
-          { id: In(uniqueRouteIds) },
-          { enabled: false },
-        );
+      const routeIds = [
+        ...new Set(
+          offices.flatMap((office) => [
+            ...(office.origenRoutes?.map((r) => r.id) ?? []),
+            ...(office.destinationRoutes?.map((r) => r.id) ?? []),
+          ]),
+        ),
+      ];
+
+      if (routeIds.length) {
+        await manager.update(Route, { id: In(routeIds) }, { enabled: false });
       }
 
       //! Deshabilitar offices
-      const officeIds = company.offices.map((o) => o.id);
+      const officeIds = offices.map((o) => o.id);
       if (officeIds.length) {
         await manager.update(Office, { id: In(officeIds) }, { enabled: false });
       }
 
-      //! Deshabilitar cashiers
-      for (const office of company.offices) {
-        if (office.cashiers?.length) {
-          const cashierIds = office.cashiers.map((c) => c.id);
-          await manager.update(
-            User,
-            { id: In(cashierIds) },
-            { enabled: false },
-          );
-        }
-      }
-
-      //! Deshabilitar buses
-      const busIds = company.buses.map((b) => b.id);
-
-      if (busIds.length) {
+      //! Deshabilitar users: admins y cajeros de la empresa, y los cajeros de sus oficinas
+      await manager.update(
+        User,
+        { company: { id: company.id } },
+        { enabled: false },
+      );
+      if (officeIds.length) {
         await manager.update(
-          Bus,
-          {
-            id: In(busIds),
-          },
-          {
-            enabled: false,
-          },
+          User,
+          { office: { id: In(officeIds) } },
+          { enabled: false },
         );
       }
 
-      //! Deshabilitar busTypes
-      const busTypeIds = company.buses
+      //! Deshabilitar buses y sus busTypes
+      const buses = await manager.find(Bus, {
+        where: { company: { id: company.id } },
+        relations: { busType: true },
+      });
+
+      const busIds = buses.map((b) => b.id);
+      if (busIds.length) {
+        await manager.update(Bus, { id: In(busIds) }, { enabled: false });
+      }
+
+      const busTypeIds = buses
         .filter((b) => b.busType)
         .map((b) => b.busType.id);
-
       if (busTypeIds.length) {
         await manager.update(
           BusType,
-          {
-            id: In(busTypeIds),
-          },
-          {
-            enabled: false,
-          },
+          { id: In(busTypeIds) },
+          { enabled: false },
         );
       }
 
       //! Deshabilitar relación OwnerCompany
       await manager.update(
         CompanyOwner,
-        {
-          company: { id: company.id },
-          enabled: true,
-        },
-        {
-          enabled: false,
-        },
+        { company: { id: company.id }, enabled: true },
+        { enabled: false },
       );
-
-      //! Deshabilitar users de company
-      if (company.users?.length) {
-        const companyUserIds = company.users.map((u) => u.id);
-        await manager.update(
-          User,
-          { id: In(companyUserIds) },
-          { enabled: false },
-        );
-      }
-
-      //! Soft delete bank account
-      /* if (company.bankAccount) {
-        await manager.softRemove(company.bankAccount);
-      } */
 
       //! Deshabilitar company
       await manager.update(Company, { id: company.id }, { enabled: false });
     });
 
+    //! solo los datos de la empresa, sin relaciones
+    const { companyOwner: _, ...companyData } = company;
+
     return {
       message: 'Company disabled',
-      company,
+      company: { ...companyData, enabled: false },
     };
   }
-
-  /* async remove(id: number) {
-    const company = await this.companyRepository.findOne({
-      where: { id },
-      relations: {
-        bankAccount: true,
-        users: true,
-        offices: true,
-        buses: { busType: true },
-        owners: true,
-      },
-    });
-
-    if (!company) throw new NotFoundException();
-
-    await this.dataSource.transaction(async (manager) => {
-      //! 1. Obtener routeIds
-
-      const routeIds = company.offices.flatMap((office) => [
-        ...(office.origenRoutes?.map((r) => r.id) || []),
-        ...(office.destinationRoutes?.map((r) => r.id) || []),
-      ]);
-
-      const uniqueRouteIds = [...new Set(routeIds)];
-
-      //! 2. Deshabilitar travels
-
-      if (uniqueRouteIds.length) {
-        await manager.update(
-          Travel,
-          {
-            route: { id: In(uniqueRouteIds) },
-            enabled: true,
-          },
-          { enabled: false },
-        );
-      }
-
-      //! 3. Deshabilitar routes
-
-      if (uniqueRouteIds.length) {
-        await manager.update(
-          Route,
-          { id: In(uniqueRouteIds) },
-          { enabled: false },
-        );
-      }
-
-      //! 4. Deshabilitar offices
-
-      const officeIds = company.offices.map((o) => o.id);
-
-      if (officeIds.length) {
-        await manager.update(Office, { id: In(officeIds) }, { enabled: false });
-      }
-
-      //! 5. Eliminar cashiers
-
-      for (const office of company.offices) {
-        if (office.cashiers?.length) {
-          await manager.softRemove(office.cashiers);
-        }
-      }
-
-      //! 6. Otros
-
-      if (company.bankAccount) {
-        await manager.softRemove(company.bankAccount);
-      }
-
-      if (company.users.length) {
-        await manager.softRemove(company.users);
-      }
-
-      if (company.buses?.length) {
-        await manager.softRemove(company.buses);
-      }
-
-      if (company.owners?.length) {
-        await manager.softRemove(company.owners);
-      }
-
-      //! 7. Eliminar company y owners
-      await manager.update(Company, { id: company.id }, { enabled: false });
-    });
-
-    return { message: 'Company deleted', company };
-  } */
 }

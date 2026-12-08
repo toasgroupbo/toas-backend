@@ -80,5 +80,4 @@ export class Company {
     inverseJoinColumn: { name: 'staffId', referencedColumnName: 'id' },
   })
   staff: Staff[];
-
 }

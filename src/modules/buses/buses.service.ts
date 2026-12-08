@@ -1,16 +1,33 @@
-import { BadRequestException, ConflictException, Injectable, NotFoundException } from '@nestjs/common';
+// Nest framework
+import {
+  Injectable,
+  ConflictException,
+  NotFoundException,
+  BadRequestException,
+} from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { DataSource, In, MoreThan, Not, Repository } from 'typeorm';
 
-import { handleDBExceptions } from 'src/common/helpers/handleDBExceptions';
+// Librerías externas
+import { In, Not, MoreThan, DataSource, Repository } from 'typeorm';
 
-import { CreateBusDto, UpdateBusDto } from './dto';
+// Tipos (interfaces + enums)
+import { SeatType } from './enums';
+import { TravelStatus } from '../travels/enums';
 
+// DTOs
+import { CreateBusDto, UpdateBusDto, DeckLayoutDto } from './dto';
+
+// Entidades
 import { Bus } from './entities/bus.entity';
 import { BusType } from './entities/bus-type.entity';
 import { Owner } from '../owners/entities/owner.entity';
 import { Travel } from '../travels/entities/travel.entity';
-import { TravelStatus } from '../travels/enums';
+
+// Servicios / helpers
+import { handleDBExceptions } from 'src/common/helpers/handleDBExceptions';
+
+//! TravelSeat.seatNumber es varchar(3): uno más largo hacía fallar con 500 la creación del viaje
+const MAX_SEAT_NUMBER_LENGTH = 3;
 
 @Injectable()
 export class BusesService {
@@ -18,7 +35,7 @@ export class BusesService {
     @InjectRepository(Bus)
     private readonly busRepository: Repository<Bus>,
 
-    private dataSource: DataSource,
+    private readonly dataSource: DataSource,
   ) {}
 
   //? ============================================================================================== */
@@ -26,31 +43,18 @@ export class BusesService {
   //? ============================================================================================== */
 
   async create(dto: CreateBusDto, companyId: number) {
-    const owner = await this.dataSource.manager.findOne(Owner, {
-      where: {
-        id: dto.ownerId,
-        enabled: true,
-        companyOwner: { company: { id: companyId }, enabled: true },
-      },
-    });
-    if (!owner) throw new NotFoundException('Owner not found or disabled');
-
+    await this.assertOwnerOfCompany(dto.ownerId, companyId);
     await this.validatePlaqueAvailable(dto.plaque, companyId);
+    this.validateLayout(dto.busType.decks);
 
     try {
-      const { busType, ...data } = dto;
-
-      //! Determina si un bus tiene o no decks
-      let decks: boolean = false;
-      if (busType.decks.length > 1) {
-        decks = true;
-      }
+      const { busType, ownerId, ...data } = dto;
 
       const newBus = this.busRepository.create({
         ...data,
-        owner: { id: dto.ownerId },
+        owner: { id: ownerId },
         busType,
-        decks,
+        decks: busType.decks.length > 1, //! si el bus tiene dos pisos
         company: { id: companyId },
       });
       return await this.busRepository.save(newBus);
@@ -95,31 +99,48 @@ export class BusesService {
   //?                                        Update                                                  */
   //? ============================================================================================== */
 
+  //! - ownerId: antes se validaba pero no se guardaba (no es columna): el dueño nunca cambiaba y los
+  //!   viajes nuevos se le seguían asignando (y pagando) al anterior. Los viajes ya creados no cambian
+  //! - busType: se actualiza el plano existente y se recalcula `decks` (antes se creaba un plano nuevo,
+  //!   el viejo quedaba huérfano y `decks` no cambiaba). Los viajes ya creados copiaron sus asientos
   async update(id: number, dto: UpdateBusDto, companyId: number) {
     const bus = await this.findOne(id, companyId);
+    const { ownerId, busType, ...data } = dto;
 
-    if (dto.ownerId) {
-      const owner = await this.dataSource.manager.findOne(Owner, {
-        where: {
-          id: dto.ownerId,
-          enabled: true,
-          companyOwner: { company: { id: companyId }, enabled: true },
-        },
-      });
-      if (!owner) throw new NotFoundException('Owner not found or disabled');
+    if (ownerId) {
+      await this.assertOwnerOfCompany(ownerId, companyId);
     }
 
     //! solo si cambia de verdad: un bus ya duplicado se puede seguir editando si el form reenvía su placa
     if (
-      dto.plaque &&
-      this.normalizePlaque(dto.plaque) !== this.normalizePlaque(bus.plaque)
+      data.plaque &&
+      this.normalizePlaque(data.plaque) !== this.normalizePlaque(bus.plaque)
     ) {
-      await this.validatePlaqueAvailable(dto.plaque, companyId);
+      await this.validatePlaqueAvailable(data.plaque, companyId);
+    }
+
+    if (busType) {
+      this.validateLayout(busType.decks);
     }
 
     try {
-      Object.assign(bus, dto);
-      return await this.busRepository.save(bus);
+      Object.assign(bus, data);
+
+      if (ownerId) {
+        bus.owner = { id: ownerId } as Owner;
+      }
+
+      if (busType) {
+        if (bus.busType) {
+          bus.busType.decks = busType.decks;
+        } else {
+          bus.busType = this.dataSource.manager.create(BusType, busType);
+        }
+        bus.decks = busType.decks.length > 1;
+      }
+
+      await this.busRepository.save(bus);
+      return await this.findOne(bus.id, companyId);
     } catch (error) {
       handleDBExceptions(error);
     }
@@ -132,11 +153,13 @@ export class BusesService {
   async remove(id: number, companyId: number) {
     const bus = await this.findOne(id, companyId);
 
+    //! solo viajes habilitados (un viaje deshabilitado no retiene al bus), como empresas y oficinas
     const hasOpenTravels = await this.dataSource.manager.exists(Travel, {
       where: [
         //! un viaje cancelado ya liberó asientos y devolvió saldos: no retiene al bus
         {
           bus: { id: bus.id },
+          enabled: true,
           travel_status: Not(
             In([
               TravelStatus.CLOSED,
@@ -148,6 +171,7 @@ export class BusesService {
         //! cerrado no significa que llegó: el bus sigue en ruta hasta su arrival_time
         {
           bus: { id: bus.id },
+          enabled: true,
           travel_status: TravelStatus.CLOSED,
           arrival_time: MoreThan(new Date()),
         },
@@ -166,12 +190,8 @@ export class BusesService {
         if (bus.busType) {
           await manager.update(
             BusType,
-            {
-              id: bus.busType.id,
-            },
-            {
-              enabled: false,
-            },
+            { id: bus.busType.id },
+            { enabled: false },
           );
         }
 
@@ -185,6 +205,81 @@ export class BusesService {
       };
     } catch (error) {
       handleDBExceptions(error);
+    }
+  }
+
+  //? ============================================================================================== */
+  //?                                        Helpers                                                 */
+  //? ============================================================================================== */
+
+  private async assertOwnerOfCompany(ownerId: number, companyId: number) {
+    const ownerExists = await this.dataSource.manager.exists(Owner, {
+      where: {
+        id: ownerId,
+        enabled: true,
+        companyOwner: { company: { id: companyId }, enabled: true },
+      },
+    });
+    if (!ownerExists)
+      throw new NotFoundException('Owner not found or disabled');
+  }
+
+  //* ============================================================================================== */
+
+  //! el plano se copia a TravelSeat al crear cada viaje: un plano inválido fallaba recién ahí (500) o
+  //! mostraba asientos sin nombre o duplicados en la app
+  private validateLayout(decks: DeckLayoutDto[]) {
+    const errors: string[] = [];
+
+    const deckNumbers = decks.map((d) => d.deck);
+    if (new Set(deckNumbers).size !== deckNumbers.length) {
+      errors.push('Deck numbers must be unique');
+    }
+
+    const seatNumbers = new Set<string>();
+
+    for (const deck of decks) {
+      const positions = new Set<string>();
+
+      for (const seat of deck.seats) {
+        const where = `deck ${deck.deck}, row ${seat.row}, column ${seat.column}`;
+        const position = `${seat.row}-${seat.column}`;
+
+        if (positions.has(position)) {
+          errors.push(`Two cells in the same position (${where})`);
+        }
+        positions.add(position);
+
+        const seatNumber = seat.seatNumber?.trim() ?? '';
+
+        if (seatNumber.length > MAX_SEAT_NUMBER_LENGTH) {
+          errors.push(
+            `Seat number "${seatNumber}" is longer than ${MAX_SEAT_NUMBER_LENGTH} characters (${where})`,
+          );
+        }
+
+        if (seat.type !== SeatType.SEAT) continue;
+
+        if (!seatNumber) {
+          errors.push(`Seat without number (${where})`);
+        } else if (seatNumbers.has(seatNumber)) {
+          errors.push(`Seat number "${seatNumber}" is repeated (${where})`);
+        } else {
+          seatNumbers.add(seatNumber);
+        }
+      }
+    }
+
+    if (!seatNumbers.size && !errors.length) {
+      errors.push('The bus layout has no seats');
+    }
+
+    if (errors.length) {
+      throw new BadRequestException({
+        statusCode: 400,
+        error: 'INVALID_BUS_LAYOUT',
+        message: errors,
+      });
     }
   }
 

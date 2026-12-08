@@ -1,4 +1,4 @@
-import { Injectable, OnModuleInit } from '@nestjs/common';
+import { Logger, Injectable, OnModuleInit } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
 
@@ -10,6 +10,8 @@ import { Permission } from './entities/permission.entity';
 
 @Injectable()
 export class SeedService implements OnModuleInit {
+  private readonly logger = new Logger(SeedService.name);
+
   constructor(
     @InjectRepository(Rol)
     private readonly rolRepository: Repository<Rol>,
@@ -63,6 +65,15 @@ export class SeedService implements OnModuleInit {
           },
 
           {
+            //! READ_ADMIN: Finanzas; READ_COMPANY: Ventas por cajero con ?companyId=X
+            resourse: ValidResourses.REPORT,
+            permissions: [
+              ValidPermissions.READ_ADMIN,
+              ValidPermissions.READ_COMPANY,
+            ],
+          },
+
+          {
             resourse: ValidResourses.ROL,
             permissions: [
               ValidPermissions.CREATE,
@@ -72,6 +83,18 @@ export class SeedService implements OnModuleInit {
 
               ValidPermissions.READ_CASHIERS, //! cashier
             ],
+          },
+
+          {
+            //! solo PATCH /settings (el GET es público: la app muestra los términos antes del login)
+            resourse: ValidResourses.SETTING,
+            permissions: [ValidPermissions.UPDATE],
+          },
+
+          {
+            //! ver vencimientos (READ) y reemplazar los certificados del BCP (UPDATE, con 2FA)
+            resourse: ValidResourses.CERTIFICATE,
+            permissions: [ValidPermissions.READ, ValidPermissions.UPDATE],
           },
 
           {
@@ -207,6 +230,12 @@ export class SeedService implements OnModuleInit {
 
           {
             resourse: ValidResourses.COMMISSION,
+            permissions: [ValidPermissions.READ_COMPANY],
+          },
+
+          {
+            //! Ventas por cajero (GET /reports/sales/by-cashier), solo de su empresa
+            resourse: ValidResourses.REPORT,
             permissions: [ValidPermissions.READ_COMPANY],
           },
 
@@ -404,7 +433,7 @@ export class SeedService implements OnModuleInit {
         });
         role = await this.rolRepository.save(role);
         role.permissions = [];
-        console.log(`✅ Rol creado: ${roleData.name}`);
+        this.logger.log(`✅ Rol creado: ${roleData.name}`);
       }
 
       // --------------------------------------------------------------------------
@@ -421,7 +450,7 @@ export class SeedService implements OnModuleInit {
             rol: role,
           });
           await this.permissionRepository.save(existing);
-          console.log(`🆕 Permiso creado para ${role.name}: ${resourse}`);
+          this.logger.log(`🆕 Permiso creado para ${role.name}: ${resourse}`);
         } else {
           const changed =
             permissions.sort().join(',') !==
@@ -429,7 +458,7 @@ export class SeedService implements OnModuleInit {
           if (changed) {
             existing.permissions = permissions;
             await this.permissionRepository.save(existing);
-            console.log(
+            this.logger.log(
               `🔄 Permiso actualizado para ${role.name}: ${resourse}`,
             );
           }
@@ -446,7 +475,7 @@ export class SeedService implements OnModuleInit {
       );
       if (obsolete.length > 0) {
         await this.permissionRepository.remove(obsolete);
-        console.log(
+        this.logger.log(
           `🗑️ Eliminados permisos obsoletos de ${role.name}: ${obsolete
             .map((p) => p.resourse)
             .join(', ')}`,
@@ -454,6 +483,6 @@ export class SeedService implements OnModuleInit {
       }
     }
 
-    console.log('✅ Seed completado correctamente');
+    this.logger.log('✅ Seed completado correctamente');
   }
 }

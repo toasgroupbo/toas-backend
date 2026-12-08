@@ -1,13 +1,21 @@
+// Nest framework
 import { Injectable, NotFoundException } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
+
+// Librerías externas
 import { Repository } from 'typeorm';
 
-import { handleDBExceptions } from 'src/common/helpers/handleDBExceptions';
-
+// DTOs
 import { CreateBankAccountDto, UpdateBankAccountDto } from './dto';
 
+// Entidades
 import { BankAccount } from './entities/bank-account.entity';
 
+// Servicios / helpers
+import { handleDBExceptions } from 'src/common/helpers/handleDBExceptions';
+
+//! sin uso hoy: los endpoints de BankAccountsController están comentados (ver el controller).
+//! Se deja para poder volver a habilitarlos
 @Injectable()
 export class BankAccountsService {
   constructor(

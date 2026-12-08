@@ -7,7 +7,8 @@ export class TwoFactorRequiredException extends ForbiddenException {
     super({
       statusCode: 403,
       error: 'TWO_FACTOR_REQUIRED',
-      message: 'You must enable two-factor authentication to perform this action',
+      message:
+        'You must enable two-factor authentication to perform this action',
     });
   }
 }

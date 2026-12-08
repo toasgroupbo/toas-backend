@@ -7,9 +7,12 @@ import {
 import { LoginType } from 'src/common/enums';
 import { GuestNotAllowedException } from '../exceptions/guest-not-allowed.exception';
 
+import { AuthRequest } from '../interfaces';
+import { Customer } from 'src/modules/customers/entities/customer.entity';
+
 export const GetCustomer = createParamDecorator(
   (data: unknown, ctx: ExecutionContext) => {
-    const req = ctx.switchToHttp().getRequest();
+    const req = ctx.switchToHttp().getRequest<AuthRequest<Customer>>();
 
     const customer = req.user;
     const userType = req.userType;

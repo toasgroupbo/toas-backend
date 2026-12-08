@@ -1,3 +1,4 @@
+// Nest framework
 import {
   Get,
   Body,
@@ -9,12 +10,20 @@ import {
 } from '@nestjs/common';
 import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
 
-import { Auth, Resource } from 'src/auth/decorators';
+// Tipos (interfaces + enums)
 import { ValidPermissions, ValidResourses } from 'src/common/enums';
 
+// DTOs
 import { UpdateBankAccountDto } from './dto';
 
+// Servicios / helpers
+import { Auth, Resource } from 'src/auth/decorators';
 import { BankAccountsService } from './bank-accounts.service';
+
+//! TODOS los endpoints están comentados: las cuentas se ven y se editan junto a la empresa
+//! (PATCH /companies/:id) y al dueño (PATCH /owners/:id, con 2FA + contraseña). El PATCH de acá
+//! cambiaba cualquier cuenta (incluida la del dueño, a donde se le paga) sin 2FA, y los GET
+//! listaban todas las cuentas sin decir de quién son
 
 //!
 @Resource(ValidResourses.BANK_ACCOUNT)
@@ -42,31 +51,31 @@ export class BankAccountsController {
   //?                                        FindAll                                                 */
   //? ============================================================================================== */
 
-  //!
+  /* //!
   @Auth(ValidPermissions.READ)
   //!
   @Get()
   findAll() {
     return this.bankAccountsService.findAll();
-  }
+  } */
 
   //? ============================================================================================== */
   //?                                        FindOne                                                 */
   //? ============================================================================================== */
 
-  //!
+  /* //!
   @Auth(ValidPermissions.READ)
   //!
   @Get(':id')
   findOne(@Param('id', ParseIntPipe) id: number) {
     return this.bankAccountsService.findOne(id);
-  }
+  } */
 
   //? ============================================================================================== */
   //?                                        Update                                                  */
   //? ============================================================================================== */
 
-  //!
+  /* //!
   @Auth(ValidPermissions.UPDATE)
   //!
   @Patch(':id')
@@ -75,7 +84,7 @@ export class BankAccountsController {
     @Body() dto: UpdateBankAccountDto,
   ) {
     return this.bankAccountsService.update(id, dto);
-  }
+  } */
 
   //? ============================================================================================== */
   //?                                        Delete                                                  */

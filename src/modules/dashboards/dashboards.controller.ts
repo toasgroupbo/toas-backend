@@ -1,21 +1,26 @@
+// Nest framework
 import { Controller, Get, Query } from '@nestjs/common';
-import { ApiBearerAuth, ApiQuery } from '@nestjs/swagger';
+import { ApiBearerAuth, ApiQuery, ApiTags } from '@nestjs/swagger';
 
-import { Auth, GetCompany, Resource } from 'src/auth/decorators';
-
+// Tipos (interfaces + enums)
 import { ValidPermissions, ValidResourses } from 'src/common/enums';
 
-import { DashboardsService } from './dashboards.service';
+// DTOs
 import {
   DashboardTravelsFilter,
   GetDashboardTravelsDto,
 } from './dto/get-dashboard-travels.dto';
+
+// Servicios / helpers
+import { Auth, GetCompany, Resource } from 'src/auth/decorators';
+import { DashboardsService } from './dashboards.service';
 
 //!
 @Resource(ValidResourses.DASHBOARD)
 @ApiBearerAuth('access-token')
 //!
 
+@ApiTags('Dashboards')
 @Controller('dashboards')
 export class DashboardsController {
   constructor(private readonly dashboardsService: DashboardsService) {}

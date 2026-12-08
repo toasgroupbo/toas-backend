@@ -1,11 +1,12 @@
 import { IsDateString, IsOptional } from 'class-validator';
 
+//! fechas 'YYYY-MM-DD' (llegan como texto en la query; antes estaban tipadas como Date)
 export class ReportPaginationDto {
   @IsOptional()
   @IsDateString()
-  startDate?: Date;
+  startDate?: string;
 
   @IsOptional()
   @IsDateString()
-  endDate?: Date;
+  endDate?: string;
 }

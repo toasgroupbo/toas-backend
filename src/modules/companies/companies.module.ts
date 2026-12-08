@@ -1,7 +1,6 @@
 import { Module } from '@nestjs/common';
 import { TypeOrmModule } from '@nestjs/typeorm';
 
-import { UsersModule } from '../users/users.module';
 import { RolesModule } from '../roles/roles.module';
 
 import { CompanyController } from './companies.controller';
@@ -11,12 +10,9 @@ import { CompanyService } from './companies.service';
 import { Company } from './entities/company.entity';
 import { CompanyOwner } from './entities/company-owners.entity';
 
+//! UsersModule se importaba sin usarse
 @Module({
-  imports: [
-    TypeOrmModule.forFeature([Company, CompanyOwner]),
-    UsersModule,
-    RolesModule,
-  ],
+  imports: [TypeOrmModule.forFeature([Company, CompanyOwner]), RolesModule],
   controllers: [CompanyController],
   providers: [CompanyService],
   exports: [TypeOrmModule],

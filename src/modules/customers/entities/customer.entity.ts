@@ -26,8 +26,10 @@ export class Customer {
   @Column('text', { unique: true, nullable: true })
   email: string | null;
 
+  //! select: false: antes estaba comentado y el hash salía en las respuestas del cliente
+  //! (login con Google/Apple, me, listado del panel). Solo loginCustomer lo pide con addSelect
   @Column('text', {
-    //select: false,
+    select: false,
     nullable: true,
   })
   password: string | null; //! pruebas
@@ -54,6 +56,8 @@ export class Customer {
   birthDate?: Date | null;
 
   @Column('jsonb', { nullable: true })
+  //! `any` a propósito: con un tipo estricto, los update() de entidades que llegan hasta Customer
+  //! por relaciones (p. ej. Transaction) dejan de compilar (_QueryDeepPartialEntity)
   billingObject?: any;
 
   @Column('text', { nullable: true, select: false })

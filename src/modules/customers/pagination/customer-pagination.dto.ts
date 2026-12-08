@@ -1,11 +1,12 @@
-import { PaginationDto } from 'src/common/pagination/pagination.dto';
-import { IsBoolean, IsDateString, IsOptional } from 'class-validator';
 import { Transform } from 'class-transformer';
+import { IsBoolean, IsDateString, IsOptional } from 'class-validator';
+
+import { PaginationDto } from 'src/common/pagination/pagination.dto';
 
 export class CustomerPaginationDto extends PaginationDto {
   @IsOptional()
   @IsBoolean()
-  @Transform(({ value }) => {
+  @Transform(({ value }: { value: unknown }) => {
     if (value === 'true') return true;
     if (value === 'false') return false;
     return value;

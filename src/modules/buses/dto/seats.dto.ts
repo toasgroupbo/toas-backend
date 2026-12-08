@@ -1,4 +1,10 @@
-import { IsEnum, IsNumber, IsString, IsOptional } from 'class-validator';
+import {
+  IsEnum,
+  IsNumber,
+  IsString,
+  MaxLength,
+  IsOptional,
+} from 'class-validator';
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 
 import { SeatType } from '../enums/seat-type.enum';
@@ -12,9 +18,11 @@ export class SeatsDto {
   @IsNumber()
   column: number;
 
-  @ApiPropertyOptional({ type: String })
+  //! obligatorio en los de tipo SEAT (lo valida BusesService.validateLayout). Máx. 3: TravelSeat.seatNumber es varchar(3)
+  @ApiPropertyOptional({ type: String, maxLength: 3, example: '1A' })
   @IsOptional()
   @IsString()
+  @MaxLength(3)
   seatNumber?: string;
 
   @ApiProperty({ enum: SeatType })

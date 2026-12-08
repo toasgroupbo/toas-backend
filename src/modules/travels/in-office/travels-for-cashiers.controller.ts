@@ -183,8 +183,11 @@ export class TravelsForCashiersController {
   @Auth(ValidPermissions.READ)
   //!
   @Get('seats-available/:id')
-  getSeatsAvailable(@Param('id', ParseIntPipe) travelId: number) {
-    return this.travelsForCashierService.getSeatsAvailable(travelId);
+  getSeatsAvailable(
+    @Param('id', ParseIntPipe) travelId: number,
+    @GetOffice() office: Office,
+  ) {
+    return this.travelsForCashierService.getSeatsAvailable(travelId, office);
   }
 
   //? ============================================================================================== */
@@ -195,8 +198,12 @@ export class TravelsForCashiersController {
   @Auth(ValidPermissions.CLOSE)
   //!
   @Post('closed/:id')
-  closed(@Param('id', ParseIntPipe) id: number, @GetUser() cashier: User) {
-    return this.travelsForCashierService.close(id, cashier); //! Get Cashier
+  closed(
+    @Param('id', ParseIntPipe) id: number,
+    @GetOffice() office: Office,
+    @GetUser() cashier: User,
+  ) {
+    return this.travelsForCashierService.close(id, office, cashier);
   }
 
   //? ============================================================================================== */

@@ -20,7 +20,7 @@ export class CreateOfficeDto {
 
   @ApiProperty({
     description: 'Place ID',
-    example: '1',
+    example: 1,
   })
   @IsNumber()
   placeId: number;

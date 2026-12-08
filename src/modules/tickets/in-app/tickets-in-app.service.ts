@@ -1,30 +1,34 @@
+// Nest framework
 import {
   Injectable,
+  ConflictException,
   NotFoundException,
   BadRequestException,
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { DataSource, EntityManager, QueryRunner, Repository } from 'typeorm';
 
-import { handleDBExceptions } from 'src/common/helpers/handleDBExceptions';
+// Librerías externas
+import {
+  In,
+  DataSource,
+  Repository,
+  QueryRunner,
+  EntityManager,
+} from 'typeorm';
 
+// Tipos (interfaces + enums)
 import { SeatStatus } from 'src/common/enums';
 import { TravelStatus } from 'src/modules/travels/enums';
 import { PaymentType, TicketStatus, TicketType } from '../enums';
 
+// DTOs
 import {
   AssignBillingDto,
   CreateTicketInAppDto,
   AssignPassengersBatchInAppDto,
 } from '../dto';
 
-import { TicketsService } from '../tickets.service';
-import { BillingsService } from '../billings.service';
-import { buildBillingSnapshot } from '../helpers/ticket-snapshots.helper';
-import { WalletService } from 'src/modules/wallet/wallet.service';
-import { TicketExpirationService } from '../ticket-expiration.service';
-import { PenaltiesService } from 'src/modules/customers/penalties.service';
-
+// Entidades
 import { Ticket } from '../entities/ticket.entity';
 import { Travel } from '../../travels/entities/travel.entity';
 import { Customer } from '../../customers/entities/customer.entity';
@@ -32,6 +36,16 @@ import {
   PaymentQR,
   PaymentStatusEnum,
 } from '../../payments/entities/payment-qr.entity';
+
+// Servicios / helpers
+import { handleDBExceptions } from 'src/common/helpers/handleDBExceptions';
+import { TicketsService } from '../tickets.service';
+import { BillingsService } from '../billings.service';
+import { buildBillingSnapshot } from '../helpers/ticket-snapshots.helper';
+import { findActiveReservation } from '../helpers/active-reservation.helper';
+import { WalletService } from 'src/modules/wallet/wallet.service';
+import { TicketExpirationService } from '../ticket-expiration.service';
+import { PenaltiesService } from 'src/modules/customers/penalties.service';
 
 @Injectable()
 export class TicketsInAppService {
@@ -62,9 +76,12 @@ export class TicketsInAppService {
     await queryRunner.startTransaction();
 
     try {
-      const travel = await this.findActiveTravel(
+      await this.assertNoActiveReservation(buyer, queryRunner.manager);
+
+      const travel = await this.ticketsService.findActiveTravel(
         dto.travelId,
         queryRunner.manager,
+        { beforeDeparture: true },
       );
 
       const ticket = await this.ticketsService.createTicketBase({
@@ -91,29 +108,22 @@ export class TicketsInAppService {
 
   //? ============================================================================================== */
 
-  private async findActiveTravel(
-    travelId: number,
+  //! NoActiveReservationGuard corre antes y fuera de esta transacción: dos pedidos a la vez
+  //! (doble toque) pasaban los dos y el cliente quedaba con dos reservas. El lock del customer
+  //! encola el segundo pedido hasta que el primero termina, y ahí ya ve la reserva creada
+  private async assertNoActiveReservation(
+    buyer: Customer,
     manager: EntityManager,
-  ): Promise<Travel> {
-    const travel = await manager.findOne(Travel, {
-      where: { id: travelId },
-      relations: { bus: true, company: true },
-    });
-    if (!travel) {
-      throw new NotFoundException(`Travel with ID ${travelId} not found`);
+  ): Promise<void> {
+    await manager
+      .createQueryBuilder(Customer, 'customer')
+      .setLock('pessimistic_write')
+      .where('customer.id = :id', { id: buyer.id })
+      .getOne();
+
+    if (await findActiveReservation(manager, buyer.id)) {
+      throw new ConflictException('You already have an active reservation');
     }
-    if (travel.travel_status !== TravelStatus.ACTIVE) {
-      throw new BadRequestException(`Travel ${travelId} is not active`);
-    }
-    if (travel.enabled === false) {
-      throw new BadRequestException(`Travel ${travelId} is not enable`);
-    }
-    if (new Date() >= new Date(travel.departure_time)) {
-      throw new BadRequestException(
-        `This travel is no longer available for app operations`,
-      );
-    }
-    return travel;
   }
 
   //? ============================================================================================== */
@@ -131,9 +141,16 @@ export class TicketsInAppService {
 
   async findAll(customer: Customer) {
     return await this.dataSource.transaction(async (manager) => {
+      //! solo los viajes donde el customer tiene reservas sin pagar: son los únicos que pueden
+      //! cambiar al vencer (antes se recorrían todos los viajes de su historial, una query por viaje)
       const travelsToExpire = await manager.find(Travel, {
         select: { id: true },
-        where: { tickets: { buyer: customer } },
+        where: {
+          tickets: {
+            buyer: { id: customer.id },
+            status: In([TicketStatus.RESERVED, TicketStatus.PENDING_PAYMENT]),
+          },
+        },
       });
 
       for (const travel of travelsToExpire) {
@@ -273,6 +290,7 @@ export class TicketsInAppService {
             ticket,
             ticket.buyer,
             queryRunner.manager,
+            'ticket_cancelled',
           );
         }
       }
