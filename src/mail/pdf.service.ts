@@ -12,6 +12,9 @@ export class PdfService {
     try {
       const page = await browser.newPage();
 
+      //! las plantillas no usan JavaScript: si algún dato llegara a colarse como HTML, no se ejecuta
+      await page.setJavaScriptEnabled(false);
+
       await page.setContent(html, { waitUntil: 'networkidle0' });
 
       return await page.pdf({

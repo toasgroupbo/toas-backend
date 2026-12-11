@@ -8,8 +8,12 @@ import {
   UseGuards,
   Controller,
   ParseIntPipe,
+  StreamableFile,
 } from '@nestjs/common';
 import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
+
+// Librerías externas
+import { Throttle, ThrottlerGuard } from '@nestjs/throttler';
 
 // Tipos (interfaces + enums)
 import { ValidResourses } from 'src/common/enums';
@@ -94,6 +98,32 @@ export class TicketsInAppController {
   @Get('get-active-reservation')
   getActiveReservation(@GetCustomer() customer: Customer) {
     return this.ticketsInAppService.getActiveReservation(customer);
+  }
+
+  //? ============================================================================================== */
+  //?                                  Download_PDF                                                  */
+  //? ============================================================================================== */
+
+  //! cada descarga levanta un Chromium (puppeteer): se limita por IP
+  //!
+  @UseGuards(ThrottlerGuard, IsVerifyGuard)
+  @Throttle({ default: { limit: 10, ttl: 60_000 } })
+  @Auth()
+  //!
+  @Get(':id/pdf')
+  async downloadPdf(
+    @Param('id', ParseIntPipe) ticketId: number,
+    @GetCustomer() customer: Customer,
+  ) {
+    const { pdf, fileName } = await this.ticketsInAppService.downloadPdf(
+      ticketId,
+      customer,
+    );
+
+    return new StreamableFile(pdf, {
+      type: 'application/pdf',
+      disposition: `attachment; filename="${fileName}"`,
+    });
   }
 
   //? ============================================================================================== */

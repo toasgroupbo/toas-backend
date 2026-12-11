@@ -8,6 +8,7 @@ import {
 } from 'typeorm';
 
 import { SeatStatus, SeatType } from '../../../common/enums';
+import type { SeatPassenger } from 'src/modules/tickets/interfaces/ticket-snapshots.interface';
 
 import { Travel } from './travel.entity';
 import { Ticket } from 'src/modules/tickets/entities/ticket.entity';
@@ -44,10 +45,7 @@ export class TravelSeat {
   createdAt: Date;
 
   @Column('jsonb', { nullable: true })
-  passenger?: {
-    name: string;
-    ci: string;
-  } | null;
+  passenger?: SeatPassenger | null;
 
   @DeleteDateColumn({ nullable: true, select: false })
   deletedAt: Date;

@@ -52,10 +52,10 @@ async function main() {
     );
   }
 
-  //! sin una URL completa, el link del mail de "recuperar contraseña" no abre
+  //! sin una URL completa, el link del mail de "recuperar contraseña" no abre y los tickets en PDF salen sin QR
   if (!isFullUrl(envs.FRONTEND_URL)) {
     logger.warn(
-      `⚠️ FRONTEND_URL no es una URL completa ("${envs.FRONTEND_URL ?? ''}"): el link de recuperar contraseña no va a funcionar`,
+      `⚠️ FRONTEND_URL no es una URL completa ("${envs.FRONTEND_URL ?? ''}"): el link de recuperar contraseña no va a funcionar y los tickets en PDF salen sin QR`,
     );
   }
 }

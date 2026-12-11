@@ -15,6 +15,12 @@ import { handleDBExceptions } from 'src/common/helpers/handleDBExceptions';
 //! máximo de pasajeros guardados por cliente: al pasarse se desvincula el más viejo
 const MAX_PASSENGERS_PER_CUSTOMER = 10;
 
+interface PassengerData {
+  fullName: string;
+  ci: string;
+  birthDate?: string | null;
+}
+
 @Injectable()
 export class PassengersService {
   constructor(
@@ -29,7 +35,7 @@ export class PassengersService {
   //! busca o crea el pasajero por CI (compartido entre oficina y app) y, si viene un customer,
   //! lo guarda en su lista de pasajeros
   async createBase(
-    dto: { fullName: string; ci: string },
+    dto: PassengerData,
     manager: EntityManager,
     customer?: Customer,
   ): Promise<Passenger> {
@@ -89,7 +95,7 @@ export class PassengersService {
   //! CI nuevo (dos clientes, o un cliente y un cajero), la segunda ya no falla con 409
   //! "Key (ci)=... already exists": espera a la primera y usa el pasajero que creó
   private async findOrCreateByCi(
-    dto: { fullName: string; ci: string },
+    dto: PassengerData,
     manager: EntityManager,
   ): Promise<Passenger> {
     const repository = manager.getRepository(Passenger);
@@ -101,15 +107,25 @@ export class PassengersService {
         .createQueryBuilder()
         .insert()
         .into(Passenger)
-        .values({ fullName: dto.fullName, ci: dto.ci })
+        .values({
+          fullName: dto.fullName,
+          ci: dto.ci,
+          birthDate: dto.birthDate ?? null,
+        })
         .orIgnore()
         .execute();
 
       passenger = await repository.findOneOrFail({ where: { ci: dto.ci } });
     }
 
-    if (passenger.fullName !== dto.fullName) {
+    //! el pasajero se comparte por CI: el último nombre y fecha de nacimiento cargados pisan a los
+    //! anteriores (la copia de cada ticket no cambia)
+    const birthDateChanged =
+      !!dto.birthDate && passenger.birthDate !== dto.birthDate;
+
+    if (passenger.fullName !== dto.fullName || birthDateChanged) {
       passenger.fullName = dto.fullName;
+      if (dto.birthDate) passenger.birthDate = dto.birthDate;
       await repository.save(passenger);
     }
 

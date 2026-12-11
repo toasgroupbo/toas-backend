@@ -273,6 +273,18 @@
         text-decoration: none;
       }
 
+      /* ── QR de validación (al costado de Detalles del Viaje) ── */
+      .qr-cell {
+        display: table-cell;
+        width: 190px;
+        padding-left: 14px;
+        vertical-align: top;
+      }
+      /* sin link (FRONTEND_URL mal cargada): QR_DISPLAY = none */
+      .qr-cell-none {
+        display: none;
+      }
+
       /* ── Footer ── */
       .footer {
         border-top: 1px solid #e8edf4;
@@ -301,9 +313,66 @@
         </div>
       </div>
 
-      <!-- ── TRIP DETAILS ── -->
+      <!-- ── RUTA Y HORARIO ── -->
+      <div class="section">
+        <p class="sec-title">Ruta y Horario</p>
+        <div class="section-box">
+          <div class="grid-row">
+            <div class="grid-cell" style="width: 50%">
+              <p class="cell-label">Origen</p>
+              <p class="cell-value">{{ORIGIN}}</p>
+            </div>
+            <div class="grid-cell" style="width: 50%">
+              <p class="cell-label">Destino</p>
+              <p class="cell-value">{{DESTINATION}}</p>
+            </div>
+          </div>
+          <div class="grid-row">
+            <div class="grid-cell" style="width: 40%">
+              <p class="cell-label">Salida</p>
+              <p class="cell-value">{{DEPARTURE_TIME}}</p>
+            </div>
+            <div class="grid-cell" style="width: 40%">
+              <p class="cell-label">Llegada estimada</p>
+              <p class="cell-value">{{ARRIVAL_TIME}}</p>
+            </div>
+            <div class="grid-cell" style="width: 20%">
+              <p class="cell-label">Duración</p>
+              <p class="cell-value">{{DURATION}}</p>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- ── PASAJEROS (una fila por asiento) ── -->
+      <div class="section">
+        <p class="sec-title">Pasajeros</p>
+        <div class="section-box">
+          <!-- LOOP START -->
+          <div class="grid-row">
+            <div class="grid-cell" style="width: 50%">
+              <p class="cell-label">Pasajero</p>
+              <p class="cell-value">{{PASSENGER_NAME}}</p>
+            </div>
+            <div class="grid-cell" style="width: 30%">
+              <p class="cell-label">CI</p>
+              <p class="cell-value">{{ID_DNI}}</p>
+            </div>
+            <div class="grid-cell" style="width: 20%">
+              <p class="cell-label">Asiento</p>
+              <span class="seat-badge">{{SEAT}}</span>
+              <p class="deck-label">Piso {{DECK}}</p>
+            </div>
+          </div>
+          <!-- LOOP END -->
+        </div>
+      </div>
+
+      <!-- ── TRIP DETAILS + QR (el QR va al costado para que el ticket entre en una hoja) ── -->
       <div class="section">
         <p class="sec-title">Detalles del Viaje</p>
+        <div style="display: table; width: 100%; border-collapse: collapse">
+        <div style="display: table-cell; vertical-align: top">
         <div class="section-box">
           <!-- Row 3: Operator -->
           <div class="stack-row">
@@ -347,6 +416,23 @@
             </p>
             <p class="cell-value-blue">{{DESTINATION_TERMINAL_ADDRESS}}</p>
           </div>
+        </div>
+        </div>
+
+        <!-- QR de validación (oculto si no hay link: QR_DISPLAY = none) -->
+        <div class="qr-cell qr-cell-{{QR_DISPLAY}}">
+          <div class="section-box" style="padding: 12px; text-align: center">
+            <img
+              src="{{QR_CODE}}"
+              alt="Código QR del ticket"
+              style="width: 140px; height: 140px"
+            />
+            <p style="margin: 6px 0 0; font-size: 10px; color: #2c4468">
+              Escanee el código para verificar el ticket y ver los datos del
+              viaje.
+            </p>
+          </div>
+        </div>
         </div>
       </div>
 

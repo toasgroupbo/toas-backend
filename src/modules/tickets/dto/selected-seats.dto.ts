@@ -8,6 +8,9 @@ import {
   IsNumberString,
 } from 'class-validator';
 
+// Tipos (interfaces + enums)
+import type { SeatPassenger } from '../interfaces/ticket-snapshots.interface';
+
 //! para guaradar en la entity
 export class SelectedSeatsDto {
   id?: number; //! id del travel_seat
@@ -19,7 +22,7 @@ export class SelectedSeatsDto {
   price: string;
 
   //! copia del pasajero: el travel_seat lo borra al cancelar/vencer el ticket
-  passenger?: { name: string; ci: string } | null;
+  passenger?: SeatPassenger | null;
 }
 
 //! para la creacion del ticket para el cajero

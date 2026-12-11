@@ -1,10 +1,18 @@
 import { Injectable } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { Between, DataSource, Repository, FindOptionsWhere } from 'typeorm';
+import {
+  Between,
+  MoreThan,
+  DataSource,
+  Repository,
+  FindOptionsWhere,
+} from 'typeorm';
 
 import { TravelStatus } from '../enums/travel-status.enum';
 
-import { TravelInAppFilterDto } from '../pagination';
+import { TravelInAppFilterDto, TravelInAppSearchDto } from '../pagination';
+
+import { paginate } from 'src/common/pagination/paginate';
 
 import { TicketExpirationService } from '../../tickets/ticket-expiration.service';
 
@@ -120,6 +128,54 @@ export class TravelsInAppService {
         date: travel.departure_time,
         price_deck_1: travel.price_deck_1,
       }));
+  }
+
+  //? ============================================================================================== */
+  //?                                        Search                                                  */
+  //? ============================================================================================== */
+
+  //! misma ruta en distintas fechas: desde el día elegido (o desde ahora) en adelante, sin tope de
+  //! fecha, ordenado por salida y paginado (la app carga de a 10). all y search-next-week no cambian
+  async search(filters: TravelInAppSearchDto) {
+    const { origin_placeId, destination_placeId, departure_time, page, limit } =
+      filters;
+
+    //! solo la parte de fecha: IsDateString también deja pasar "2026-12-20T10:00:00Z"
+    const now = new Date();
+    const dayStart = departure_time
+      ? new Date(`${departure_time.slice(0, 10)}T00:00:00-04:00`)
+      : now;
+    const from = dayStart > now ? dayStart : now;
+
+    const result = await paginate(
+      this.travelRepository,
+      {
+        where: {
+          enabled: true,
+          travel_status: TravelStatus.ACTIVE,
+          departure_time: MoreThan(from),
+          route: {
+            officeOrigin: { place: { id: origin_placeId } },
+            officeDestination: { place: { id: destination_placeId } },
+          },
+        },
+        relations: {
+          bus: { busType: true, company: true },
+          route: {
+            officeOrigin: { place: true },
+            officeDestination: { place: true },
+          },
+        },
+        //! id de desempate: con dos salidas a la misma hora, el orden entre páginas no se mezcla
+        order: { departure_time: 'ASC', id: 'ASC' },
+      },
+      { page, limit },
+    );
+
+    return {
+      ...result,
+      data: result.data.map((travel) => this.toPublicTravel(travel)),
+    };
   }
 
   //? ============================================================================================== */

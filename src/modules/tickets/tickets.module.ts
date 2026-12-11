@@ -14,6 +14,9 @@ import { TicketsForCashierService } from './in-office/tickets-for-cashiers.servi
 import { TicketsInAppController } from './in-app/tickets-in-app.controller';
 import { TicketsInAppService } from './in-app/tickets-in-app.service';
 
+import { TicketsPublicController } from './public/tickets-public.controller';
+import { TicketsPublicService } from './public/tickets-public.service';
+
 import { TicketExpirationService } from './ticket-expiration.service';
 
 import { BillingsService } from './billings.service';
@@ -34,10 +37,12 @@ import { WalletModule } from '../wallet/wallet.module';
     TicketsController,
     TicketsInAppController,
     TicketsForCashiersController,
+    TicketsPublicController,
   ],
   providers: [
     TicketsService,
     TicketsInAppService,
+    TicketsPublicService,
     TicketsForCashierService,
     TicketExpirationService,
     BillingsService,

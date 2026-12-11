@@ -31,6 +31,7 @@ import {
   CreateTicketInOfficeDto,
 } from './dto';
 import { PassengerSeatBatchDto } from './dto/assign-passengers-batch-in-app.dto';
+import { TicketDocumentDto } from 'src/mail/dto/sendmail-payment-confirmation.dto';
 import { TicketForCashierFilterDto } from './pagination/ticket-for-cashier-pagination.dto';
 
 // Entidades
@@ -53,6 +54,17 @@ import {
   buildSeatsSnapshot,
   buildTravelSnapshot,
 } from './helpers/ticket-snapshots.helper';
+import {
+  ageAt,
+  ADULT_AGE,
+  toLaPazDate,
+  isFutureBirthDate,
+} from './helpers/passenger-age.helper';
+import {
+  formatTicketNumber,
+  buildTicketVerifyUrl,
+} from './helpers/ticket-public.helper';
+import { AdultPassengerRequiredException } from 'src/auth/exceptions/adult-passenger-required.exception';
 
 @Injectable()
 export class TicketsService {
@@ -81,6 +93,7 @@ export class TicketsService {
     type,
     paymentType,
     billing,
+    contactPhone,
     manager,
   }: {
     dto: CreateTicketInAppDto | CreateTicketInOfficeDto;
@@ -90,6 +103,7 @@ export class TicketsService {
     type: TicketType;
     paymentType: PaymentType;
     billing?: Billing;
+    contactPhone?: string;
     manager: EntityManager;
   }) {
     try {
@@ -155,6 +169,7 @@ export class TicketsService {
         travel,
         buyer: buyer,
         soldBy: user,
+        contactPhone: contactPhone ?? null,
 
         seats: buildSeatsSnapshot(seats),
         billingSnapshot: buildBillingSnapshot(billing),
@@ -432,109 +447,153 @@ export class TicketsService {
 
   private async sendPaymentConfirmationEmail(ticketId: number) {
     try {
-      const ticket = await this.ticketRepository.findOne({
-        where: { id: ticketId },
-        relations: {
-          travel: {
-            route: {
-              officeOrigin: true,
-              officeDestination: true,
-            },
-            bus: { busType: true },
-            company: true,
-          },
-          travelSeats: true,
-          buyer: true,
-          billing: true,
-        },
-      });
+      const ticket = await this.findTicketForDocument({ id: ticketId });
 
       if (!ticket) {
         throw new NotFoundException(`Ticket ${ticketId} not found`);
       }
 
-      const travel = ticket.travel;
-      const route = travel.route;
-      const buyer = ticket.buyer;
-
       //! sin comprador con email (venta en oficina o cliente eliminado) no hay a quién enviar
-      if (!buyer?.email) return;
+      if (!ticket.buyer?.email) return;
 
-      //! fotos del momento de la venta; fallback a relaciones en vivo para tickets viejos
-      const billingData = ticket.billingSnapshot ?? ticket.billing;
-      const snap = ticket.travelSnapshot;
-
-      const mailDto = {
-        to: buyer.email,
-        ticketId: ticket.id,
-        ticketNumber: `TK-${ticket.id.toString().padStart(6, '0')}`,
-        ticketDate: this.formatIssueDate(ticket.createdAt),
-        totalPrice: Number(ticket.total_price),
-
-        customerName: billingData?.nombre || buyer.name || 'Cliente',
-        customerEmail: buyer.email,
-        customerPhone: buyer.phone || 'No registrado',
-        customerCi: billingData?.ci || buyer.ci || 'No registrado',
-
-        companyName: snap?.companyName || travel.company?.name || 'Empresa',
-        lane: travel.lane?.toString() || 'No asignado',
-        saleType:
-          ticket.type === TicketType.IN_APP ? 'Aplicación' : 'Presencial',
-        paymentMethod:
-          ticket.payment_type === PaymentType.QR ? 'QR' : 'Efectivo',
-
-        origin: snap?.origin.officeName ?? route.officeOrigin?.name,
-        destination:
-          snap?.destination.officeName ?? route.officeDestination?.name,
-        departureDate: this.formatDateTime(travel.departure_time),
-        departureDay: new Date(travel.departure_time).toLocaleDateString(
-          'es-BO',
-          {
-            day: '2-digit',
-            month: '2-digit',
-            year: 'numeric',
-            timeZone: 'America/La_Paz',
-          },
-        ),
-        departureTime: new Date(travel.departure_time).toLocaleTimeString(
-          'es-BO',
-          {
-            hour: '2-digit',
-            minute: '2-digit',
-            hour12: false,
-            timeZone: 'America/La_Paz',
-          },
-        ),
-        arrivalDate: this.formatDateTime(travel.arrival_time),
-        duration: this.calculateDuration(
-          travel.departure_time,
-          travel.arrival_time,
-        ),
-        terminalAddress:
-          snap?.origin.address ||
-          route.officeOrigin?.address ||
-          'Terminal Central',
-        terminalDestinationAddress:
-          snap?.destination.address ||
-          route.officeDestination?.address ||
-          'Terminal Central',
-
-        passengers: ticket.travelSeats.map((seat) => ({
-          name: seat.passenger?.name || 'pasajero',
-          ci: seat.passenger?.ci || 'No registrado',
-          seat: seat.seatNumber,
-          deck: seat.deck?.toString() || '1',
-          price: Number(seat.price),
-        })),
-      };
-
-      await this.mailService.sendMail(mailDto);
+      await this.mailService.sendMail({
+        to: ticket.buyer.email,
+        ...this.buildTicketDocument(ticket),
+      });
     } catch (error) {
       this.logger.error(
         `Error building confirmation email for ticket ${ticketId}`,
         error instanceof Error ? error.stack : String(error),
       );
     }
+  }
+
+  //? ============================================================================================== */
+  //?                                     Ticket_PDF                                                 */
+  //? ============================================================================================== */
+
+  //! "Descargar ticket" de la app: el mismo PDF (con QR) que va en el mail. Solo tickets propios y pagados
+  async generateTicketPdfForCustomer(ticketId: number, customer: Customer) {
+    const ticket = await this.findTicketForDocument({
+      id: ticketId,
+      buyer: { id: customer.id },
+    });
+
+    if (!ticket) throw new NotFoundException('Ticket not found');
+
+    if (ticket.status !== TicketStatus.SOLD) {
+      throw new BadRequestException('Only paid tickets can be downloaded');
+    }
+
+    const document = this.buildTicketDocument(ticket);
+    const pdf = await this.mailService.generateTicketPdf(document);
+
+    return { pdf, fileName: `ticket-${document.ticketNumber}.pdf` };
+  }
+
+  //? ============================================================================================== */
+
+  private findTicketForDocument(where: FindOptionsWhere<Ticket>) {
+    return this.ticketRepository.findOne({
+      where,
+      relations: {
+        travel: {
+          route: {
+            officeOrigin: true,
+            officeDestination: true,
+          },
+          bus: { busType: true },
+          company: true,
+        },
+        travelSeats: true,
+        buyer: true,
+        billing: true,
+      },
+    });
+  }
+
+  //? ============================================================================================== */
+
+  //! requiere las relaciones de findTicketForDocument
+  private buildTicketDocument(ticket: Ticket): TicketDocumentDto {
+    const travel = ticket.travel;
+    const route = travel.route;
+    const buyer = ticket.buyer;
+
+    //! fotos del momento de la venta; fallback a relaciones en vivo para tickets viejos
+    const billingData = ticket.billingSnapshot ?? ticket.billing;
+    const snap = ticket.travelSnapshot;
+
+    const verifyUrl = buildTicketVerifyUrl(ticket.publicToken);
+    if (!verifyUrl) {
+      this.logger.error(
+        `FRONTEND_URL no es una URL completa: el ticket ${ticket.id} sale sin QR`,
+      );
+    }
+
+    return {
+      ticketId: ticket.id,
+      ticketNumber: formatTicketNumber(ticket.id),
+      ticketDate: this.formatIssueDate(ticket.createdAt),
+      totalPrice: Number(ticket.total_price),
+
+      customerName: billingData?.nombre || buyer?.name || 'Cliente',
+      customerEmail: buyer?.email ?? '',
+      //! el teléfono de la compra; el del perfil solo para tickets de antes de guardarlo
+      customerPhone: ticket.contactPhone || buyer?.phone || 'No registrado',
+      customerCi: billingData?.ci || buyer?.ci || 'No registrado',
+
+      companyName: snap?.companyName || travel.company?.name || 'Empresa',
+      lane: travel.lane?.toString() || 'No asignado',
+      saleType: ticket.type === TicketType.IN_APP ? 'Aplicación' : 'Presencial',
+      paymentMethod: ticket.payment_type === PaymentType.QR ? 'QR' : 'Efectivo',
+
+      origin: snap?.origin.officeName ?? route.officeOrigin?.name,
+      destination:
+        snap?.destination.officeName ?? route.officeDestination?.name,
+      departureDate: this.formatDateTime(travel.departure_time),
+      departureDay: new Date(travel.departure_time).toLocaleDateString(
+        'es-BO',
+        {
+          day: '2-digit',
+          month: '2-digit',
+          year: 'numeric',
+          timeZone: 'America/La_Paz',
+        },
+      ),
+      departureTime: new Date(travel.departure_time).toLocaleTimeString(
+        'es-BO',
+        {
+          hour: '2-digit',
+          minute: '2-digit',
+          hour12: false,
+          timeZone: 'America/La_Paz',
+        },
+      ),
+      arrivalDate: this.formatDateTime(travel.arrival_time),
+      duration: this.calculateDuration(
+        travel.departure_time,
+        travel.arrival_time,
+      ),
+      terminalAddress:
+        snap?.origin.address ||
+        route.officeOrigin?.address ||
+        'Terminal Central',
+      terminalDestinationAddress:
+        snap?.destination.address ||
+        route.officeDestination?.address ||
+        'Terminal Central',
+
+      verifyUrl,
+
+      passengers: ticket.travelSeats.map((seat) => ({
+        name: seat.passenger?.name || 'pasajero',
+        ci: seat.passenger?.ci || 'No registrado',
+        seat: seat.seatNumber,
+        deck: seat.deck?.toString() || '1',
+        price: Number(seat.price),
+      })),
+    };
   }
 
   //? ============================================================================================== */
@@ -792,6 +851,15 @@ export class TicketsService {
   ): Promise<void> {
     const { passengers, ticketId, customer, companyId } = data;
 
+    const futureBirthDate = passengers.find((p) =>
+      isFutureBirthDate(p.passenger.birthDate),
+    );
+    if (futureBirthDate) {
+      throw new BadRequestException(
+        `Birth date of passenger ${futureBirthDate.passenger.ci} cannot be in the future`,
+      );
+    }
+
     for (const item of passengers) {
       const seat = await this.findAndValidateEditableSeat(
         item.seatId,
@@ -804,14 +872,17 @@ export class TicketsService {
         {
           fullName: item.passenger.name,
           ci: item.passenger.ci,
+          birthDate: item.passenger.birthDate,
         },
         manager,
         customer,
       );
 
+      //! la fecha del request (no la del pasajero compartido): es la que se validó para este ticket
       seat.passenger = {
         name: passenger.fullName,
         ci: passenger.ci,
+        birthDate: item.passenger.birthDate,
       };
 
       await manager.save(seat);
@@ -820,13 +891,36 @@ export class TicketsService {
     //! se refresca la copia de pasajeros en el ticket (sobrevive a la cancelación)
     const ticket = await manager.findOne(Ticket, {
       where: { id: ticketId },
-      relations: { travelSeats: true },
+      relations: { travelSeats: true, travel: true },
     });
 
-    if (ticket) {
-      await manager.update(Ticket, ticket.id, {
-        seats: buildSeatsSnapshot(ticket.travelSeats),
-      });
+    if (!ticket) return;
+
+    //! solo la app (pedido 2026-12-11): en oficina el cajero tiene a los pasajeros enfrente
+    if (customer) {
+      this.assertHasAdultPassenger(ticket);
+    }
+
+    await manager.update(Ticket, ticket.id, {
+      seats: buildSeatsSnapshot(ticket.travelSeats),
+    });
+  }
+
+  //? ============================================================================================== */
+
+  //! se mira el ticket entero (no solo los pasajeros de este request): la app puede asignar en
+  //! varias llamadas. La edad se calcula al día de la salida en Bolivia. Un pasajero sin fecha
+  //! (cargado antes de este cambio) no cuenta como adulto
+  private assertHasAdultPassenger(ticket: Ticket): void {
+    const departureDate = toLaPazDate(ticket.travel.departure_time);
+
+    const hasAdult = ticket.travelSeats.some((seat) => {
+      const birthDate = seat.passenger?.birthDate;
+      return !!birthDate && ageAt(birthDate, departureDate) >= ADULT_AGE;
+    });
+
+    if (!hasAdult) {
+      throw new AdultPassengerRequiredException();
     }
   }
 

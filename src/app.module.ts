@@ -42,6 +42,10 @@ import { ReportsModule } from './modules/reports/reports.module';
       password: envs.DB_PASSWORD,
       autoLoadEntities: true,
       synchronize: true,
+      //! default de las columnas @Generated('uuid') (ticket.publicToken): gen_random_uuid() viene en
+      //! Postgres 13+, así que funciona aunque el usuario de la BD no pueda instalar extensiones
+      //! (con el valor por defecto, uuid-ossp, el arranque fallaría en ese caso)
+      uuidExtension: 'pgcrypto',
     }),
 
     //! no es global: solo aplica donde se usa @UseGuards(ThrottlerGuard) (hoy los endpoints de auth:

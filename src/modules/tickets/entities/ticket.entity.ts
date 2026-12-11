@@ -5,6 +5,7 @@ import {
   ManyToOne,
   OneToMany,
   OneToOne,
+  Generated,
   JoinColumn,
   CreateDateColumn,
   DeleteDateColumn,
@@ -32,6 +33,16 @@ import { TravelSeat } from 'src/modules/travels/entities/travel-seat.entity';
 export class Ticket {
   @PrimaryGeneratedColumn()
   id: number;
+
+  //! va en el QR del ticket (link a la consulta pública). No se usa el id porque es correlativo:
+  //! con él cualquiera podría recorrer los tickets ajenos. @Generated('uuid') y no un default a mano:
+  //! synchronize reconoce el default uuid como "generated" y, con un default escrito a mano, vería
+  //! una diferencia en cada arranque y podría recrear la columna (todos los QR quedarían inválidos).
+  //! Al agregar la columna, Postgres le genera un token a cada ticket existente
+  @Index({ unique: true })
+  @Column({ type: 'uuid' })
+  @Generated('uuid')
+  publicToken: string;
 
   @Column({ type: 'text', default: TicketType.IN_OFFICE })
   type: TicketType;
@@ -74,6 +85,10 @@ export class Ticket {
   //! empresa, origen y destino al momento de la venta (oficinas y empresa se pueden renombrar)
   @Column({ type: 'jsonb', nullable: true })
   travelSnapshot?: TicketTravelSnapshot | null;
+
+  //! teléfono de contacto del comprador al momento de la compra en la app (el del perfil puede cambiar)
+  @Column('text', { nullable: true })
+  contactPhone?: string | null;
 
   @Column('boolean', { default: false })
   past: boolean;

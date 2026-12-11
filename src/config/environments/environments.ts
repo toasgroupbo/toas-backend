@@ -114,7 +114,8 @@ const environmentsSchema = joi
     MAIL_FROM: optionalString(),
 
     //Frontend
-    //! arma el link de "recuperar contraseña". No bloquea el arranque: si no es una URL completa,
+    //! arma el link de "recuperar contraseña" y el del QR de los tickets (FRONTEND_URL/ticket/:token).
+    //! No bloquea el arranque: si no es una URL completa,
     //! main.ts lo avisa en el log
     FRONTEND_URL: optionalString(),
 

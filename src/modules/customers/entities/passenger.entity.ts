@@ -19,6 +19,10 @@ export class Passenger {
   @Column('text', { unique: true })
   ci: string;
 
+  //! YYYY-MM-DD (pg devuelve las columnas date como texto). null en pasajeros viejos
+  @Column({ type: 'date', nullable: true })
+  birthDate?: string | null;
+
   @CreateDateColumn({
     type: 'timestamptz',
   })

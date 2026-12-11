@@ -1,10 +1,12 @@
 // Librerías externas
 import { ApiProperty } from '@nestjs/swagger';
 import {
+  Matches,
   IsArray,
   IsNumber,
   IsString,
   IsNotEmpty,
+  IsDateString,
   ArrayUnique,
   ArrayNotEmpty,
   ValidateNested,
@@ -25,6 +27,14 @@ export class PassengerDto {
   @IsString()
   @IsNotEmpty()
   ci: string;
+
+  //! obligatoria en app y oficina. Que no sea futura se valida en el service (con la fecha de Bolivia)
+  @ApiProperty({ example: '1990-05-21', description: 'Formato YYYY-MM-DD' })
+  @Matches(/^\d{4}-\d{2}-\d{2}$/, {
+    message: 'birthDate must be a date in YYYY-MM-DD format',
+  })
+  @IsDateString({ strict: true })
+  birthDate: string;
 }
 
 //? ============================================================================================== */

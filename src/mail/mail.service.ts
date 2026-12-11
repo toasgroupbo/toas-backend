@@ -1,7 +1,11 @@
 import { Injectable } from '@nestjs/common';
 import { MailerService } from '@nestjs-modules/mailer';
+import * as QRCode from 'qrcode';
 
-import { SendMailPaymentConfirmationDto } from './dto/sendmail-payment-confirmation.dto';
+import {
+  TicketDocumentDto,
+  SendMailPaymentConfirmationDto,
+} from './dto/sendmail-payment-confirmation.dto';
 
 import { PdfService } from './pdf.service';
 import { TemplateService } from './template.service';
@@ -14,10 +18,18 @@ export class MailService {
     private readonly templateService: TemplateService,
   ) {}
 
-  async sendMail(dto: SendMailPaymentConfirmationDto) {
-    const { to } = dto;
+  //? ============================================================================================== */
+  //?                                    Ticket_PDF                                                  */
+  //? ============================================================================================== */
 
-    //! 1. DATA para PDF
+  //! el mismo PDF para el mail de confirmación y para "Descargar ticket" en la app
+  async generateTicketPdf(dto: TicketDocumentDto) {
+    //! 1. QR con el link de la consulta pública (sin link, el PDF sale sin QR)
+    const qrCode = dto.verifyUrl
+      ? await QRCode.toDataURL(dto.verifyUrl, { margin: 1, width: 280 })
+      : '';
+
+    //! 2. DATA para PDF
     const pdfData = {
       TICKET_ID: dto.ticketNumber,
       ISSUE_DATE: dto.ticketDate,
@@ -33,17 +45,30 @@ export class MailService {
       BUS_CLASS: 'Normal',
       BAGGAGE_ALLOWANCE: '20kg',
       YEAR: new Date().getFullYear(),
+      QR_CODE: qrCode,
+      QR_DISPLAY: qrCode ? 'block' : 'none',
     };
 
-    //! 2. Generar HTML del PDF
+    //! 3. Generar HTML del PDF
     const ticketHtml = this.templateService.populateTemplate(
       'booking-ticket-pdf',
       pdfData,
       dto.passengers,
     );
 
-    //! 3. Generar PDF
-    const pdfBuffer = await this.pdfService.generatePdf(ticketHtml);
+    //! 4. Generar PDF
+    return this.pdfService.generatePdf(ticketHtml);
+  }
+
+  //? ============================================================================================== */
+  //?                                Payment_Confirmation                                            */
+  //? ============================================================================================== */
+
+  async sendMail(dto: SendMailPaymentConfirmationDto) {
+    const { to } = dto;
+
+    //! 1-3. PDF del ticket (con QR)
+    const pdfBuffer = await this.generateTicketPdf(dto);
 
     //! 4. DATA para el recibo de compra
     const receiptData = {

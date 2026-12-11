@@ -46,6 +46,7 @@ import { findActiveReservation } from '../helpers/active-reservation.helper';
 import { WalletService } from 'src/modules/wallet/wallet.service';
 import { TicketExpirationService } from '../ticket-expiration.service';
 import { PenaltiesService } from 'src/modules/customers/penalties.service';
+import { PhoneRequiredException } from 'src/auth/exceptions/phone-required.exception';
 
 @Injectable()
 export class TicketsInAppService {
@@ -78,6 +79,12 @@ export class TicketsInAppService {
     try {
       await this.assertNoActiveReservation(buyer, queryRunner.manager);
 
+      const contactPhone = await this.resolveContactPhone(
+        buyer,
+        dto.contactPhone,
+        queryRunner.manager,
+      );
+
       const travel = await this.ticketsService.findActiveTravel(
         dto.travelId,
         queryRunner.manager,
@@ -90,6 +97,7 @@ export class TicketsInAppService {
         type: TicketType.IN_APP,
         paymentType: PaymentType.QR,
         travel,
+        contactPhone,
         manager: queryRunner.manager,
       });
 
@@ -124,6 +132,32 @@ export class TicketsInAppService {
     if (await findActiveReservation(manager, buyer.id)) {
       throw new ConflictException('You already have an active reservation');
     }
+  }
+
+  //? ============================================================================================== */
+
+  //! teléfono de contacto de la compra: el que manda la app (y se guarda en el perfil para las
+  //! próximas compras) o, si no manda, el del perfil. Sin ninguno de los dos no se reserva.
+  //! El customer ya está bloqueado por assertNoActiveReservation
+  private async resolveContactPhone(
+    buyer: Customer,
+    contactPhone: string | undefined,
+    manager: EntityManager,
+  ): Promise<string> {
+    if (contactPhone) {
+      await manager.update(Customer, buyer.id, { phone: contactPhone });
+      return contactPhone;
+    }
+
+    const customer = await manager.findOne(Customer, {
+      where: { id: buyer.id },
+      select: { id: true, phone: true },
+    });
+
+    const profilePhone = customer?.phone?.trim();
+    if (!profilePhone) throw new PhoneRequiredException();
+
+    return profilePhone;
   }
 
   //? ============================================================================================== */
@@ -237,6 +271,14 @@ export class TicketsInAppService {
         closed: travel_status === TravelStatus.CLOSED,
       };
     });
+  }
+
+  //? ============================================================================================== */
+  //?                                  Download_PDF                                                  */
+  //? ============================================================================================== */
+
+  async downloadPdf(ticketId: number, customer: Customer) {
+    return this.ticketsService.generateTicketPdfForCustomer(ticketId, customer);
   }
 
   //? ============================================================================================== */
