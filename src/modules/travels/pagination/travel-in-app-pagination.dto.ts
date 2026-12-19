@@ -25,7 +25,7 @@ export class TravelInAppFilterDto {
   departure_time?: string;
 }
 
-//! GET /travels/in-app/search: misma ruta desde departure_time (o desde ahora) en adelante, paginado
+//! GET /travels/in-app/search: misma ruta solo el día departure_time (sin él: hoy), paginado
 export class TravelInAppSearchDto extends TravelInAppFilterDto {
   @IsOptional()
   @IsInt()

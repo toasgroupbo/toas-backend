@@ -95,7 +95,8 @@ export class TravelsInAppController {
     name: 'departure_time',
     required: false,
     type: Date,
-    description: 'Día desde el que se busca (YYYY-MM-DD). Sin él: desde ahora',
+    description:
+      'Día que se busca (YYYY-MM-DD). Sin él: hoy. Solo ese día, sin los viajes que ya salieron',
   })
   @ApiQuery({
     name: 'origin_placeId',

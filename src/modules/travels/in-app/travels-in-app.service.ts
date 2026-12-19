@@ -1,12 +1,6 @@
 import { Injectable } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import {
-  Between,
-  MoreThan,
-  DataSource,
-  Repository,
-  FindOptionsWhere,
-} from 'typeorm';
+import { Between, DataSource, Repository, FindOptionsWhere } from 'typeorm';
 
 import { TravelStatus } from '../enums/travel-status.enum';
 
@@ -134,17 +128,24 @@ export class TravelsInAppService {
   //?                                        Search                                                  */
   //? ============================================================================================== */
 
-  //! misma ruta en distintas fechas: desde el día elegido (o desde ahora) en adelante, sin tope de
-  //! fecha, ordenado por salida y paginado (la app carga de a 10). all y search-next-week no cambian
+  //! solo el día elegido (sin fecha: hoy), sin los viajes que ya salieron, ordenado por salida y
+  //! paginado (la app carga de a 10). Si ese día no hay nada, vuelve vacío: no salta al día siguiente
   async search(filters: TravelInAppSearchDto) {
     const { origin_placeId, destination_placeId, departure_time, page, limit } =
       filters;
 
-    //! solo la parte de fecha: IsDateString también deja pasar "2026-12-20T10:00:00Z"
     const now = new Date();
-    const dayStart = departure_time
-      ? new Date(`${departure_time.slice(0, 10)}T00:00:00-04:00`)
-      : now;
+
+    //! solo la parte de fecha: IsDateString también deja pasar "2026-12-20T10:00:00Z".
+    //! Sin fecha se usa el día de hoy en Bolivia (UTC-4 fijo, sin horario de verano)
+    const day =
+      departure_time?.slice(0, 10) ??
+      new Date(now.getTime() - 4 * 60 * 60 * 1000).toISOString().slice(0, 10);
+
+    const dayStart = new Date(`${day}T00:00:00-04:00`);
+    const dayEnd = new Date(`${day}T23:59:59.999-04:00`);
+
+    //! si el día es hoy arranca desde ahora; si es un día pasado, from > dayEnd y vuelve vacío
     const from = dayStart > now ? dayStart : now;
 
     const result = await paginate(
@@ -153,7 +154,7 @@ export class TravelsInAppService {
         where: {
           enabled: true,
           travel_status: TravelStatus.ACTIVE,
-          departure_time: MoreThan(from),
+          departure_time: Between(from, dayEnd),
           route: {
             officeOrigin: { place: { id: origin_placeId } },
             officeDestination: { place: { id: destination_placeId } },
